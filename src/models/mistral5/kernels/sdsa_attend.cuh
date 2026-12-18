@@ -2,6 +2,7 @@
 // prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
 #pragma once
 
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"
@@ -96,6 +97,41 @@ template <>
 struct RawTile<KvFmt::Bf16> {
     uint4 a0, a0b, a1, a1b;
 };
+template <>
+struct RawTile<KvFmt::Nvfp4> {
+    uint2 a0, a1;
+    uint8_t s0, s1;
+};
+
+__device__ __forceinline__ uint2 load_u2_checked(const uint8_t* p, bool aligned8) {
+    if (aligned8) return *reinterpret_cast<const uint2*>(p);
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+    return make_uint2(w[0], w[1]);
+}
+
+__device__ __forceinline__ void unpack16_nvfp4_to_smem(uint2 raw, uint8_t sc, __nv_bfloat16* dst) {
+    const float s = ::basalt::kernels::kv4_e4m3_value(sc) * 16384.0f;
+    uint4 out0, out1;
+    const uint32_t w0 = raw.x, w1 = raw.y;
+    out0.x = pack_bf16(::basalt::kernels::kv4_e2m1_value14(w0 & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14((w0 >> 4) & 15u) * s);
+    out0.y = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w0 >> 8) & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14((w0 >> 12) & 15u) * s);
+    out0.z = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w0 >> 16) & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14((w0 >> 20) & 15u) * s);
+    out0.w = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w0 >> 24) & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14(w0 >> 28) * s);
+    out1.x = pack_bf16(::basalt::kernels::kv4_e2m1_value14(w1 & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14((w1 >> 4) & 15u) * s);
+    out1.y = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w1 >> 8) & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14((w1 >> 12) & 15u) * s);
+    out1.z = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w1 >> 16) & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14((w1 >> 20) & 15u) * s);
+    out1.w = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w1 >> 24) & 15u) * s,
+                       ::basalt::kernels::kv4_e2m1_value14(w1 >> 28) * s);
+    *reinterpret_cast<uint4*>(dst) = out0;
+    *reinterpret_cast<uint4*>(dst + 8) = out1;
+}
 
 __device__ __forceinline__ uint4 load_u4_checked(const uint8_t* p, bool aligned16) {
     if (aligned16) return *reinterpret_cast<const uint4*>(p);
@@ -125,6 +161,20 @@ __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ 
             r.a1 = load_u4_checked(p, aligned16);
             r.a1b = load_u4_checked(p + 16, aligned16);
         }
+    } else if constexpr (F == KvFmt::Nvfp4) {
+        const bool aligned8 = ((((uintptr_t) cache) | rb) & 7u) == 0u;
+        const size_t coff = (size_t) (part * (kSdsaHeadDim / 2) + (e_off >> 1));
+        const size_t soff = (size_t) (kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (e_off >> 4));
+        if (k_idx0 >= 0) {
+            const uint8_t* p = cache + (size_t) k_idx0 * rb;
+            r.a0 = load_u2_checked(p + coff, aligned8);
+            r.s0 = p[soff];
+        }
+        if (k_idx1 >= 0) {
+            const uint8_t* p = cache + (size_t) k_idx1 * rb;
+            r.a1 = load_u2_checked(p + coff, aligned8);
+            r.s1 = p[soff];
+        }
     } else {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
         if (k_idx0 >= 0) r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + boff, aligned16);
@@ -140,6 +190,9 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem& sm
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off + 8]) = r.a0b;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off]) = r.a1;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off + 8]) = r.a1b;
+    } else if constexpr (F == KvFmt::Nvfp4) {
+        unpack16_nvfp4_to_smem(r.a0, r.s0, &sm.kv[kk0][e_off]);
+        unpack16_nvfp4_to_smem(r.a1, r.s1, &sm.kv[kk1][e_off]);
     } else {
         unpack16_to_smem<F>(r.a0, &sm.kv[kk0][e_off]);
         unpack16_to_smem<F>(r.a1, &sm.kv[kk1][e_off]);
@@ -177,13 +230,32 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
-        if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
+        if constexpr (F == KvFmt::Bf16 || F == KvFmt::Nvfp4) return make_float4(1.f, 1.f, 1.f, 1.f);
         const int32_t key = key_at(t_base, tid);
         return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
     };
 
     uint32_t qa[8][4];
-    {
+    if constexpr (F == KvFmt::Nvfp4) {
+        const float* qr = q + (size_t) r * ld_q;
+        float* xs = reinterpret_cast<float*>(&sm.kv[0][0]);
+        __nv_bfloat16* qrot = &sm.kv[2][0];
+        for (int h = 0; h < heads; ++h) {
+            const float y = ::basalt::kernels::kv4_hadamard256(qr[(size_t) h * kSdsaHeadDim + tid], xs, tid);
+            qrot[(size_t) h * kSdsaHeadDim + tid] = __float2bfloat16_rn(y);
+        }
+        for (int h = heads; h < kSdsaMaxHeads; ++h) qrot[(size_t) h * kSdsaHeadDim + tid] = __float2bfloat16_rn(0.f);
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d0 = grp * 128 + ks * 16 + 2 * t;
+            qa[ks][0] = *reinterpret_cast<const uint32_t*>(&qrot[(size_t) g * kSdsaHeadDim + d0]);
+            qa[ks][1] = *reinterpret_cast<const uint32_t*>(&qrot[(size_t) (g + 8) * kSdsaHeadDim + d0]);
+            qa[ks][2] = *reinterpret_cast<const uint32_t*>(&qrot[(size_t) g * kSdsaHeadDim + d0 + 8]);
+            qa[ks][3] = *reinterpret_cast<const uint32_t*>(&qrot[(size_t) (g + 8) * kSdsaHeadDim + d0 + 8]);
+        }
+        __syncthreads();
+    } else {
         const float* qr = q + (size_t) r * ld_q;
         auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
 #pragma unroll
@@ -302,15 +374,41 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
     if constexpr (WHOLE_ROW) {
         const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
+        if constexpr (F == KvFmt::Nvfp4) {
+            float* in_f = reinterpret_cast<float*>(&sm.kv[0][0]);
+            float* xs = reinterpret_cast<float*>(&sm.kv[2][0]);
+            for (int h = 0; h < heads; ++h) {
+                __syncthreads();
+                if (g == h) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-            if (g < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
-                    make_float2(o[j][0] / l0, o[j][1] / l0);
-            if (g + 8 < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
-                    make_float2(o[j][2] / l1, o[j][3] / l1);
+                    for (int j = 0; j < 4; ++j) {
+                        const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                        in_f[d] = o[j][0] / l0;
+                        in_f[d + 1] = o[j][1] / l0;
+                    }
+                } else if (g + 8 == h) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                        in_f[d] = o[j][2] / l1;
+                        in_f[d + 1] = o[j][3] / l1;
+                    }
+                }
+                __syncthreads();
+                const float val = ::basalt::kernels::kv4_hadamard256(in_f[tid], xs, tid);
+                out[((size_t) r * heads + h) * kSdsaHeadDim + tid] = val;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
+                if (g < heads)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+                        make_float2(o[j][0] / l0, o[j][1] / l0);
+                if (g + 8 < heads)
+                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
+                        make_float2(o[j][2] / l1, o[j][3] / l1);
+            }
         }
     } else {
         const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
@@ -327,7 +425,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,
 // and writes fp32 (Q8 == false) or bit-exact Q8_1 blocks (Q8 == true, 1 warp = 32 values = 1 block).
-template <bool Q8>
+template <bool Q8, bool NVFP4>
 __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                             const Part* __restrict__ parts, const float* __restrict__ outs, float* __restrict__ out,
                             ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0) {
@@ -365,7 +463,11 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
             O += outs[pi * kSdsaHeadDim + d] * expf(parts[pi].m - M);
         }
     }
-    const float val = O / L;
+    float val = O / L;
+    if constexpr (NVFP4) {
+        __shared__ float xs[kSdsaHeadDim];
+        val = ::basalt::kernels::kv4_hadamard256(val, xs, d);
+    }
     if constexpr (Q8) {
         const size_t blk_idx = ((size_t) r * heads + h) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);
         ::basalt::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);
