@@ -103,11 +103,8 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
 }
 
 // Block per row (256 threads = kSdsaHeadDim): Hadamard-rotate K and V, quantize per 16 values to E2M1 + E4M3 scale.
-__global__ void __launch_bounds__(kSdsaHeadDim) kv_store_nvfp4_kernel(const float* __restrict__ k,
-                                                                      const float* __restrict__ v, int64_t ld,
-                                                                      const int32_t* __restrict__ pos,
-                                                                      uint8_t* __restrict__ cache, int64_t cs) {
-    bk::pdl_wait();
+__device__ void kv_store_nvfp4_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
+                                     const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs) {
     const int r = blockIdx.x, d = threadIdx.x;
     __shared__ float xs[kSdsaHeadDim];
     uint8_t* row = cache + (size_t) pos[r] * (size_t) cs;
@@ -121,6 +118,23 @@ __global__ void __launch_bounds__(kSdsaHeadDim) kv_store_nvfp4_kernel(const floa
         if ((d & 1) == 0) row[part * (kSdsaHeadDim / 2) + (d >> 1)] = (uint8_t) (c | (next << 4));
         if ((d & 15) == 0) row[kSdsaHeadDim + part * (kSdsaHeadDim / 16) + (d >> 4)] = (uint8_t) sc;
     }
+}
+
+__global__ void __launch_bounds__(kSdsaHeadDim) kv_store_nvfp4_kernel(const float* __restrict__ k,
+                                                                      const float* __restrict__ v, int64_t ld,
+                                                                      const int32_t* __restrict__ pos,
+                                                                      uint8_t* __restrict__ cache, int64_t cs) {
+    bk::pdl_wait();
+    kv_store_nvfp4_stage(k, v, ld, pos, cache, cs);
+}
+
+__global__ void __launch_bounds__(kSdsaHeadDim) kv_store_nvfp4_rows_kernel(const float* __restrict__ k,
+                                                                           const float* __restrict__ v, int64_t ld,
+                                                                           const int32_t* __restrict__ pos,
+                                                                           const uint8_t* const* __restrict__ row_kv,
+                                                                           int64_t cs) {
+    bk::pdl_wait();
+    kv_store_nvfp4_stage(k, v, ld, pos, const_cast<uint8_t*>(row_kv[blockIdx.x]), cs);
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -708,8 +722,13 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
 void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const uint8_t* const* row_kv,
                    const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(kv_store_rows_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv, kv_stride(c),
-                   (int) c.fmt);
+    if (c.fmt == KvFmt::Nvfp4) {
+        bk::launch_pdl(kv_store_nvfp4_rows_kernel, dim3(rows), dim3(kSdsaHeadDim), 0, (cudaStream_t) stream, k, v, ld, pos,
+                       row_kv, kv_stride(c));
+    } else {
+        bk::launch_pdl(kv_store_rows_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, row_kv,
+                       kv_stride(c), (int) c.fmt);
+    }
     check("kv_store_rows");
 }
 
