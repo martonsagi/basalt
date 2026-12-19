@@ -50,11 +50,16 @@ static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (unperm_st_) cudaStreamSynchronize(unperm_st_);
     free_all();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : unperm_ev_)
+        if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
+    if (unperm_st_) cudaStreamDestroy(unperm_st_);
     if (copy_) cudaStreamDestroy(copy_);
     const auto& peers = m_.tier()->peers();
     for (size_t c = 0; c < bounce_.st.size(); ++c) {
@@ -122,12 +127,18 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&unperm_st_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
     for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create the prompt's events";
+            return false;
+        }
+    for (cudaEvent_t& e : unperm_ev_)
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
         }
@@ -195,9 +206,22 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
-    unperm_scr_ = m_.tier()->sparse_down()
-                      ? (uint8_t*) a((size_t) g.n_latent * (size_t) (g.n_ff_exp / 32) * 17u)
-                      : nullptr;
+    unperm_scr_ = nullptr;
+    unperm_slots_ = 0;
+    if (m_.tier()->sparse_down()) {
+        const size_t down_bytes = (size_t) g.n_latent * (size_t) (g.n_ff_exp / 32) * 17u;
+        for (int slots : {48, 24, 8, 1}) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, (size_t) slots * down_bytes) == cudaSuccess) {
+                bufs_.owned.push_back(p);
+                unperm_scr_ = (uint8_t*) p;
+                unperm_slots_ = slots;
+                break;
+            }
+            cudaGetLastError();
+        }
+        if (!unperm_scr_) ok = false;
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -209,11 +233,14 @@ cudaError_t PromptPath::alloc_all() {
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
+    if (unperm_st_) cudaStreamSynchronize(unperm_st_);
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
     bufs_.base = nullptr;
     bufs_.left = 0;
     staging_ = nullptr;
+    unperm_scr_ = nullptr;
+    unperm_slots_ = 0;
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
@@ -390,7 +417,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 }
                 // Before the first pass writes its work buffers, save any experts they
                 // would cover directly in the two layers of staging. Later passes refill them.
-                if (l < 2 && x.host) {
+                // Skip when sparse_down is active: lent VRAM copies are already row-major while RAM blobs are permuted.
+                if (l < 2 && x.host && !tier->sparse_down()) {
                     // The initial clear has already consumed any slot overlapping staging.
                     const uint8_t* src_ptr = tier->lent_copy(l, e, loan);
                     const uintptr_t src_addr = (uintptr_t) src_ptr, begin = (uintptr_t) staging_;
@@ -436,6 +464,8 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
     cudaStreamSynchronize(st);
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (unperm_st_) cudaStreamSynchronize(unperm_st_);
     free_all();
     return restore_tier(st, err);
 }
@@ -504,6 +534,34 @@ void PromptPath::issue(int l, int rows) {
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     };
+    // the RAM homes: when sparse_down is active, overlap H2D and GPU unpermute in chunks on unperm_st_
+    if (m_.tier()->sparse_down() && unperm_scr_ && unperm_st_ && card < 0 && !ram_[(size_t) l].empty()) {
+        const auto& list = ram_[(size_t) l];
+        const int n = (int) list.size();
+        const int chunks = std::min(kUnpermChunks, n);
+        const size_t down_off = m_.tier()->fmt(l).down_off;
+        for (int ci = 0; ci < chunks; ++ci) {
+            const int i0 = (ci * n) / chunks;
+            const int i1 = ((ci + 1) * n) / chunks;
+            for (int i = i0; i < i1; ++i) {
+                const Staged& x = list[(size_t) i];
+                if (x.batch) {
+                    queue(b, x);
+                } else {
+                    uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+                    cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+                }
+            }
+            flush_copies(cudaMemcpyHostToDevice, copy_);
+            cudaEventRecord(unperm_ev_[ci], copy_);
+            cudaStreamWaitEvent(unperm_st_, unperm_ev_[ci], 0);
+            uint8_t* base = staging_ + ((size_t) b * stage_n_ + list[(size_t) i0].k) * slot + down_off;
+            core::unpermute_mxfp4_down_batch_inplace_gpu(base, (size_t) slot, i1 - i0, unperm_scr_, unperm_slots_,
+                                                         m_.geo().n_latent, m_.geo().n_ff_exp, unperm_st_);
+        }
+        cudaEventRecord(copied_[b], unperm_st_);
+        return;
+    }
     for (Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
         if (x.ready) {
@@ -517,7 +575,7 @@ void PromptPath::issue(int l, int rows) {
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
     // cover a full layer of transfers. Fill a short first batch from the second layer.
-    if (l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
+    if (l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty() && !m_.tier()->sparse_down()) {
         cudaStreamWaitEvent(copy_, done_[1], 0);
         for (Staged& x : ram_[1]) {
             if (batch_dst_.size() >= (size_t) stage_n_) break;
@@ -527,13 +585,11 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
-    if (m_.tier()->sparse_down() && unperm_scr_) {
+    if (m_.tier()->sparse_down() && unperm_scr_ && !ram_[(size_t) l].empty()) {
         const size_t down_off = m_.tier()->fmt(l).down_off;
-        for (const Staged& x : ram_[(size_t) l]) {
-            if (!x.host) continue;
-            uint8_t* dst = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
-            core::unpermute_mxfp4_down_inplace_gpu(dst + down_off, unperm_scr_, m_.geo().n_latent, m_.geo().n_ff_exp, copy_);
-        }
+        uint8_t* base = staging_ + (size_t) b * stage_n_ * slot + down_off;
+        core::unpermute_mxfp4_down_batch_inplace_gpu(base, (size_t) slot, (int) ram_[(size_t) l].size(),
+                                                     unperm_scr_, unperm_slots_, m_.geo().n_latent, m_.geo().n_ff_exp, copy_);
     }
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
