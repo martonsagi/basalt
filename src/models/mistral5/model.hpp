@@ -37,6 +37,7 @@ constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin =
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    bool tiled = false;   ///< native_mxfp8_pack_tiles order for both prompt and window products
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -111,6 +112,8 @@ public:
     const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
     const int32_t* draft_map() const { return dmap_; }
     const uint8_t* head_screen() const { return head_screen_; }
+    const void* head_vproxy() const { return head_vproxy_; }
+    void* vhead_ws() const { return vhead_ws_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
@@ -149,6 +152,9 @@ public:
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    /// The bytes the sessions' caches hold from the pool (cells and slot state): what a take-back that falls short may be
+    /// short by (ExpertTier::reclaim).
+    uint64_t caches_held() const;
     int reserve_mib() const { return reserve_mib_; }
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
     /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
@@ -164,6 +170,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
+    void tile_weights();
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
@@ -180,6 +187,8 @@ private:
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
+    void* head_vproxy_ = nullptr;      // the verify head's 2-bit copy (mx_vhead)
+    void* vhead_ws_ = nullptr;         // mx_vhead's scratch (zeroed on attach, self-zeroed per call)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_ = nullptr;      // the spare rows' tokens, staged for their gather
@@ -220,8 +229,9 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);
 
 /// What the start sizes beside the experts' tier for a context: the slots, the rows of a batch window, the KV pool's cells
-/// and budget, and `need`, the bytes the tier keeps free beside its copies (cells, the slots' state room, the shared scratch
-/// and the kernel modules' room). One function sizes the start and its dry run.
+/// and budget, `need` (the full context bytes the tier keeps free beside fixed homes and for the refusal check), and
+/// `copy_need` (the bytes kept free beside lendable copies, or `need` when the tier is frozen). One function sizes the start
+/// and its dry run.
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;

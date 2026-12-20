@@ -115,7 +115,7 @@ bool Session::split_sync() const {
 
 // The main card: the embedding, its layers, the rows to the next card; then the last card's final-normed rows back and the
 // head over the last `head` rows (as body()).
-void Session::split_main_body(int rows, int head, int64_t full_keys, float* logits) {
+void Session::split_main_body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
@@ -125,7 +125,7 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
         const Mat& em = m_.embedding();
         embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        layers(x, 0, m_.cut().end(0), rows, full_keys, stream_);
+        layers(x, 0, m_.cut().end(0), rows, full_keys, stream_, tree);
     }
     const SplitShared::Hand& h = sp.into[1];
     bk::copy_from_mapped(h.x, x.x, n, stream_);
@@ -147,7 +147,7 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
 }
 
 // A later card: the rows of the card before it, its layers, the rows on to the next card or (the last) back to the main one.
-void Session::split_card_body(int card, int rows, int64_t full_keys) {
+void Session::split_card_body(int card, int rows, int64_t full_keys, bool tree) {
     SplitShared& sp = *sh_->split;
     SplitShared::Card& cd = sp.cards[(size_t) card];
     Shared& x = *cd.sh;
@@ -160,7 +160,7 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
     bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
     {
         bk::PdlScope pdl(true, true);
-        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, full_keys, st);
+        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, full_keys, st, tree);   // (the card's own key tables)
     }
     if (card + 1 < m_.cut().cards()) {
         const SplitShared::Hand& out = sp.into[(size_t) card + 1];
@@ -176,7 +176,9 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
 // A window over the cards: every card's graph for the window's shape (a decode window's `shape`, or a batch's composition
 // from view_), captured before any of them runs (a graph waits on the card before it, so no kernel may load lazily while a
 // wait holds a card), the later cards' launched first. The window before has run on every card when the flags come down.
-bool Session::split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err) {
+// `tree`: a tree window (tree_window): its key tables and depths, staged in tree_h_ and on the main card by forward, go to
+// every later card too, and each card's layers read their own copy (`shape` holds the tree's bit, so its graphs are its own).
+bool Session::split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree) {
     SplitShared& sp = *sh_->split;
     const int n = m_.cut().cards();
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !sp.sync()) {
@@ -190,6 +192,7 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
         SplitShared::Card& cd = sp.cards[(size_t) c];
         const core::OnDevice on(cd.dev);
         cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
+        if (tree) cudaMemcpyAsync(cd.sh->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, cd.stream);
     }
     std::vector<core::CapturedGraph>* gs = nullptr;
     std::vector<uint64_t> key;
@@ -207,8 +210,8 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
             const core::OnDevice on(m_.device_of(c));
             const cudaStream_t st = c > 0 ? sp.cards[(size_t) c].stream : stream_;
             if (!fresh[(size_t) c].begin(st, err)) return false;
-            if (c > 0) split_card_body(c, rows, full_keys);
-            else split_main_body(rows, head, full_keys, logits);
+            if (c > 0) split_card_body(c, rows, full_keys, tree);
+            else split_main_body(rows, head, full_keys, logits, tree);
             if (!fresh[(size_t) c].end(st, err)) return false;
         }
         gs = view_ ? &sp.batch.insert(std::move(key), std::move(fresh)) : &(split_graphs_[shape] = std::move(fresh));
@@ -221,11 +224,13 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 }
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
-// copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
+// copied to the next card (no rounding at the cut); the main card's stream waits for the last card. `taps`: the drafter's
+// taps of the rows are taken, a later card's on the main card. `kv_only`: PromptPath::forward's, for the card of the
+// model's last layer; no card takes that layer's rows back.
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool kv_only) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
-    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
+    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), taps, kv_only);
     else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
     const PromptPath* prev = &sh_->prompt;
     cudaStream_t prev_st = stream_;
@@ -248,7 +253,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
             cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
         }
-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
+        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, taps, kv_only);
         prev = &p;
         prev_st = cd.stream;
     }

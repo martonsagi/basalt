@@ -41,7 +41,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
-    if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err, tree) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -79,10 +79,18 @@ KvSegs Session::kv_segs(int l) const {
 }
 
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
-// those of its rows: a row's arithmetic does not depend on the rows beside it.
+// those of its rows: a row's arithmetic does not depend on the rows beside it. A batch's window of several rows is a
+// group of its own (its rows from the group's first share their tiles, attn_chunks); windows of one row group together.
 void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    for (int r0 = 0; r0 < rows; r0 += kRows) {
-        const int n = std::min(kRows, rows - r0);
+    for (int r0 = 0, n = 0; r0 < rows; r0 += n) {
+        n = std::min(kRows, rows - r0);
+        if (a.kv.at.n > 0) {
+            const int k = bk::seg_of(a.kv.at, r0), end = a.kv.at.row0[k + 1];
+            if (end - a.kv.at.row0[k] > 1) n = std::min(n, end - r0);
+            else
+                for (int j = k + 1; j < a.kv.at.n && j - k < n; ++j)
+                    if (a.kv.at.row0[j + 1] - a.kv.at.row0[j] > 1) n = j - k;
+        }
         Attn g = a;
         g.q = a.q + (size_t) r0 * qd;
         g.pos = a.pos + r0;

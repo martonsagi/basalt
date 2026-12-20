@@ -22,8 +22,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
-  the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
-  experts sit where.
+  the shared CPU kernels. A second card quantizes an expert's input with the main card's own instruction sequence, so an expert
+  gives the same rows on either card. The card and the CPU sum the same product in a different order, so a greedy reply can
+  depend on which experts sit where.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
@@ -35,6 +36,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+- **Expert placement:** which experts sit on the card decides which the card computes and which the CPU computes, and the two
+  can round an expert differently. Two placements of one build (a different `--max-context`, which sizes the copies, or a
+  different `--vram-reserve-mib`) differ by a mean KL of 0.002 and agree on the top token for 97.9 to 98.6% of 999 scored rows of
+  a natural-text passage after a 9,000-token prompt, with perplexity within 0.2% either way; one placement run twice is
+  bit-identical.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.

@@ -36,10 +36,13 @@ struct SlotWin {
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
+    bool headless = false;   // a reading window that asks for no head: no row of it is picked from
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
+    bool cost_planned = false;   // DraftCost chose this slot's exact row limit (bypass Session::own_window)
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
+    double draft_end_ms = 0;   // host wall time spent waiting/reading this slot's drafts in draft_end()
     bool have_parts = false;
     basalt::core::WindowParts parts{};
 };

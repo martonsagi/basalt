@@ -30,7 +30,8 @@ int64_t proj_width(const Geometry& g) {
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false,
+              int64_t scores = kPromptScores) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
@@ -110,8 +111,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
     w.ex_rows = share ? scratch : f(pairs);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    // a window's passes are its rows; a prompt slice's as many rows as its scores' buffer holds (up to 1,024)
+    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? scores : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
@@ -196,19 +197,19 @@ size_t lp_floats(const Geometry& g, int rows) {
 
 }  // namespace
 
-uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share) {
+uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share, int64_t scores) {
     Work w;
     uint64_t sum = 0;
     lay_work(w, g, R, context, [&](size_t b) -> void* {
         sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
         return nullptr;
-    }, false, share);
+    }, false, share, scores);
     return sum;
 }
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs) {
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs, int64_t scores) {
     bool ok = true;
-    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, true);
+    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, true, scores);
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }
@@ -237,7 +238,8 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 // The batch's row tables: each sparse attention layer's (and the MTP block's) cache of every row.
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
-    b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.row_kv = (const uint8_t**) a((size_t) 2 * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));   // and row_ik after it
+    b.row_ik = b.row_kv + (size_t) (g.sdsa_layers() + 1) * kBatchCap;
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -338,7 +340,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's segment tables";
         return false;
     }
-    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
+    if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * 2 * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
@@ -498,6 +500,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         }
     } else if (n < win_rows_) {
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
+    } else if (win_inplace_) {
+        // The one-row window updated gs_ in place; gs_win_ was not written.
     } else if (graphs_.empty()) {
         // Batch windows read both addresses from the segment table staged each time.
         // Once a solo graph captures them the two buffers must stay in their roles.
@@ -513,13 +517,16 @@ bool Session::settle(int64_t pos, std::string& err) {
             // State i predicts token i+1. The previous state sits immediately before the window's taps.
             const size_t first = (size_t) (from + 1 - win_pos_);
             const float* h = h_last_ + first * g_.n_embd;
-            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
+            if (!history_queue(from, (int) (to - from), win_tok_.data() + first, h) &&
+                !mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err))
+                return false;
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;
     }
     win_pos_ = pos;
     win_rows_ = 0;
+    win_inplace_ = false;
     return true;
 }
 

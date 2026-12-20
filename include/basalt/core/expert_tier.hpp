@@ -60,6 +60,9 @@ struct ExpertTierSpec {
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
     int n_layers = 0, n_expert = 0, top_k = 0;
+    /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
+    /// expert gives the same rows on either card.
+    bool lead_quantizer = false;
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;
@@ -102,20 +105,25 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
-    /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
-    /// experts and kPromoteUses with the file's, the way the first model ran them.
+    /// CPU misses required before an expert is eligible to promote (saturates at `admit_uses` until promoted, and halves
+    /// every `kUseHalfLife` tokens); 0: the repeat-miss rule with RAM holding all experts and kPromoteUses with the file's,
+    /// the way the first model ran them.
     int admit_uses = 0;
     /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
     /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.
     int claims_per_row = 0;
-    /// With victim_half_life: an admitted expert is promoted only when its lookup count is at least this much above its
-    /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
-    /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
+    /// With victim_half_life (integer looks_ mode): an admitted expert is promoted only when its lookup count is at least
+    /// this much above its victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so
+    /// swapping two experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model
+    /// ran them. Ignored when `admit_ratio` or `admit_floor` selects continuous heat mode.
     int admit_margin = 0;
-    /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
-    /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
-    /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
-    /// over hundreds of tokens keeps its slot through a run of experts that come once.
+    /// With victim_half_life: when either is > 0, opts into continuous exponential-decay heat (`2^(-n_tokens /
+    /// victim_half_life)`, uncapped) with relative+additive hysteresis (`cand >= victim * admit_ratio + admit_floor`) on
+    /// warm victims and hot-first promotion order. Leaving both 0 keeps the legacy integer `looks_` path unchanged.
+    float admit_ratio = 0.0f;
+    float admit_floor = 0.0f;
+    /// Tokens after which the lookup counts that pick the main card's victims halve (or the continuous exponential half-life
+    /// when `admit_ratio` or `admit_floor` is > 0); 0: the slot used longest ago gives way, the way the first model ran them.
     int victim_half_life = 0;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
@@ -249,7 +257,9 @@ public:
     /// copied before it returns. Homes stay.
     void lend_all();
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
-    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
+    /// `held_by_caches`: the bytes the model's caches hold from the card; a take-back that falls short by no more than that
+    /// is logged as information, not as a warning (the caches grew into the room the lend gave up).
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, uint64_t held_by_caches = 0);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -403,6 +413,8 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// True when RAM W_down is stored in sparse column-major MXFP4 layout (GPU copies un-permute W_down).
+    bool sparse_down() const { return sparse_down_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -614,7 +626,8 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
-    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] capped lookup counts, halved every victim_half_life tokens
+    std::vector<float> heat_;               ///< [layer * n_expert + e] continuous exponential-decay lookup heat (opt-in via admit_ratio/floor)
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending {
@@ -689,7 +702,7 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
-    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
+    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU misses toward a promotion (reads_ open or admit_uses > 0)
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
@@ -714,6 +727,10 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    bool sparse_down_ = false;
+    uint8_t* sparse_down_copy_scratch_ = nullptr;
+    uint8_t* sparse_down_fetch_scratch_ = nullptr;
+    bool init_sparse_down(std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
@@ -751,5 +768,14 @@ inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int
     }
     return used;
 }
+
+/// GPU inverse of mxfp4_permute_down_colmajor: restores row-major block_mxfp4 W_down on device.
+void unpermute_mxfp4_down_gpu(const uint8_t* src_colmajor, uint8_t* dst_rowmajor, int n_embd, int n_ff,
+                              cudaStream_t stream);
+void unpermute_mxfp4_down_inplace_gpu(uint8_t* down_dev, uint8_t* scratch_dev, int n_embd, int n_ff,
+                                      cudaStream_t stream);
+void unpermute_mxfp4_down_batch_inplace_gpu(uint8_t* down_base, size_t slot_stride, int n_experts,
+                                            uint8_t* scratch_dev, int scratch_slots, int n_embd, int n_ff,
+                                            cudaStream_t stream);
 
 }  // namespace basalt::core

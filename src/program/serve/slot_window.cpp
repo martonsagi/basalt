@@ -23,8 +23,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
+        const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
+        w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, fold_rows);
         w.from_sfx = false;
         w.from_grammar = false;
         w.n_neural = 0;
@@ -38,7 +40,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
+        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
@@ -48,7 +50,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = std::min(s.max_window(), room);
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1
+                                                         : own > 0 ? own
+                                                         : w.confident ? sl.n_dr + 1
+                                                         : bpolicy->window(sl.dprob, sl.n_dr),
+                               most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -409,6 +415,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (!w.line.empty()) decode_tokens += w.kept;   // an empty line: the grammar's dead end on row 0 sent no token
     }
     basalt::core::progress_beat();
+    w.draft_end_ms = 0.0;
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
         const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
@@ -417,7 +424,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        w.draft_end_ms = std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
+        gap_work_ms += w.draft_end_ms;
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
         if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;
@@ -439,6 +447,30 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
+        if (w.cost_planned && !w.from_sfx && !(T > 1 && w.chance[0] > 1.5f)) {
+            const int n_eval = std::min(w.from_grammar ? w.n_neural : (T - 1), basalt::spec::DraftPolicy::kMaxT);
+            if (n_eval > 0) {
+                const int tested = std::min(n_eval, a + 1);
+                double obs_sum = 0.0, exp_sum = 0.0;
+                bool ok_cal = true;
+                for (int i = 0; i < tested; ++i) {
+                    const double ch = bpolicy->chance_rate(w.chance[i]);
+                    if (!std::isfinite(ch)) {
+                        ok_cal = false;
+                        break;
+                    }
+                    obs_sum += (i < a) ? 1.0 : 0.0;
+                    exp_sum += ch;
+                }
+                if (ok_cal) {
+                    constexpr double kSlotCalDecay = 0.92;
+                    constexpr double kSlotCalPrior = 8.0;
+                    sl.accept_obs = kSlotCalDecay * sl.accept_obs + obs_sum;
+                    sl.accept_exp = kSlotCalDecay * sl.accept_exp + exp_sum;
+                    sl.accept_scale = std::clamp((sl.accept_obs + kSlotCalPrior) / (sl.accept_exp + kSlotCalPrior), 0.5, 1.5);
+                }
+            }
+        }
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {

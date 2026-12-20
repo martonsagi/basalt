@@ -130,6 +130,121 @@ int main(int argc, char** argv) {
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
     }
 
+    {   // pre-converted BF16 pooled keys + cp.async scorer: bitwise vs qsa_block_scores_bf16, vs CPU double,
+        // interleaved session stride, multi-tile width invariance, and guard checks
+        uint16_t* d_pbf = dalloc<uint16_t>((size_t) MAXB * ID);
+        const bool conv_ok = k::qsa_pooled_to_bf16(d_pooled, (int64_t) ID, MAXB - 1, S_, d_pbf, st);
+        g_fail += !conv_ok;
+        for (const Case& c : cases) {
+            std::vector<float> q((size_t) c.nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
+            for (int i = 0; i < c.nq; ++i) {
+                steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
+                steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
+                steps[i * k::kStepCount + k::kStepWidth] = 1;
+            }
+            up(d_q, q);
+            up(d_steps, steps);
+            const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
+            ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
+            ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
+            const bool ok_pre = k::qsa_block_scores_bf16_pre(d_pbf, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, active - 1);
+            const bool ok_bf = k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
+            const bool same = ok_pre && ok_bf && std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+            double max_abs = 0.0, max_rel = 0.0;
+            for (int i = 0; i < c.nq; ++i)
+                for (int b = 0; b <= c.nbid[i]; ++b) {
+                    const float* key = b == c.nbid[i] ? dead.data() : pooled.data() + (size_t) b * ID;
+                    double sc = 0.0;
+                    for (int h = 0; h < IQ; ++h) {
+                        double d = 0.0;
+                        for (int j = 0; j < ID; ++j) d += (double) key[j] * q[((size_t) i * IQ + h) * ID + j];
+                        sc += d > 0.0 ? d : 0.0;
+                    }
+                    if (b == c.nbid[i] && c.nkv[i] % R != 0) sc += 1e9;
+                    const double g = got[(size_t) i * MAXB + b];
+                    max_abs = std::max(max_abs, std::fabs(g - sc));
+                    max_rel = std::max(max_rel, std::fabs(g - sc) / std::max(1.0, std::fabs(sc)));
+                }
+            const bool ok = same && max_rel < 0.25;
+            g_fail += !ok;
+            std::printf("%-30s bf16_pre vs bf16: %s; vs CPU double: max |d| %.3g, max rel %.3g  %s\n", c.label,
+                        same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
+        }
+        // misaligned pointer refusal and active_blocks == 0 tail-only case
+        const bool bad_align = k::qsa_pooled_to_bf16(d_pooled, (int64_t) ID, 16, S_, d_pbf + 1, st) ||
+                               k::qsa_block_scores_bf16_pre(d_pbf + 1, d_dead, d_q, d_steps, 1, MAXB, S_, d_a, st, 16);
+        std::vector<int32_t> zst(k::kStepCount, 0);
+        zst[k::kStepNKv] = 3; zst[k::kStepNBid] = 0; zst[k::kStepWidth] = 3;
+        up(d_steps, zst);
+        ck(cudaMemset(d_a, 0, (size_t) MAXB * 4), "z");
+        ck(cudaMemset(d_b, 0, (size_t) MAXB * 4), "z");
+        const bool z_pre = k::qsa_block_scores_bf16_pre(d_pbf, d_dead, d_q, d_steps, 1, MAXB, S_, d_a, st, 0);
+        const bool z_bf = k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, 1, MAXB, S_, d_b, st, 1);
+        ck(cudaStreamSynchronize(st), "sync");
+        const auto zg = down(d_a, (size_t) MAXB), zr = down(d_b, (size_t) MAXB);
+        const bool guard_ok = !bad_align && z_pre && z_bf && std::memcmp(zg.data(), zr.data(), zg.size() * 4) == 0;
+        g_fail += !guard_ok;
+        std::printf("%-30s bf16_pre guards (align, active=0): %s  %s\n", "edge cases",
+                    guard_ok ? "pass" : "FAIL", guard_ok ? "ok" : "FAIL");
+        // multi-tile prompt batch at interleaved session stride (10 layers) + row width invariance across 1..65 rows
+        const int L = 10, NQ = 65;
+        const int64_t ps = (int64_t) ID * L, mb = 16384 + 2;
+        std::vector<float> kh((size_t) mb * ps), qb((size_t) NQ * IQ * ID);
+        for (auto& x : kh) x = nd(rng);
+        for (auto& x : qb) x = nd(rng);
+        float* d_k = dalloc<float>(kh.size());
+        float* d_qb = dalloc<float>(qb.size());
+        int32_t* d_sb = dalloc<int32_t>((size_t) NQ * k::kStepCount);
+        float *d_sa = dalloc<float>((size_t) NQ * mb), *d_sr = dalloc<float>((size_t) NQ * mb);
+        up(d_k, kh);
+        up(d_qb, qb);
+        std::vector<int32_t> stb((size_t) NQ * k::kStepCount, 0);
+        for (int i = 0; i < NQ; ++i) {
+            const int64_t nkv = 65536 - NQ + 1 + i;
+            stb[(size_t) i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+            stb[(size_t) i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
+            stb[(size_t) i * k::kStepCount + k::kStepWidth] = 1;
+        }
+        up(d_sb, stb);
+        const int64_t top_nbid = stb[(size_t) (NQ - 1) * k::kStepCount + k::kStepNBid];
+        const bool conv_s = k::qsa_pooled_to_bf16(d_k, ps, top_nbid, S_, d_pbf, st);
+        int bad = !conv_s;
+        for (int w : {1, 31, 32, 33, 64, 65}) {
+            const int64_t act = stb[(size_t) (w - 1) * k::kStepCount + k::kStepNBid];
+            ck(cudaMemset(d_sa, 0, (size_t) w * mb * 4), "z");
+            ck(cudaMemset(d_sr, 0, (size_t) w * mb * 4), "z");
+            bad += !k::qsa_block_scores_bf16_pre(d_pbf, d_dead, d_qb, d_sb, w, mb, S_, d_sa, st, act);
+            bad += !k::qsa_block_scores_bf16(d_k, ps, d_dead, d_qb, d_sb, w, mb, S_, d_sr, st, act + 1);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto g = down(d_sa, (size_t) w * mb), r = down(d_sr, (size_t) w * mb);
+            bad += std::memcmp(g.data(), r.data(), g.size() * 4) != 0;
+            if (w == NQ) {
+                for (int i : {0, 1, 31, 32, 63, 64}) {
+                    ck(cudaMemset(d_sr, 0, (size_t) mb * 4), "z");
+                    bad += !k::qsa_block_scores_bf16_pre(d_pbf, d_dead, d_qb + (size_t) i * IQ * ID,
+                                                         d_sb + i * k::kStepCount, 1, mb, S_, d_sr, st,
+                                                         stb[(size_t) i * k::kStepCount + k::kStepNBid]);
+                    ck(cudaStreamSynchronize(st), "sync");
+                    const auto one = down(d_sr, (size_t) mb);
+                    bad += std::memcmp(g.data() + (size_t) i * mb, one.data(), (size_t) mb * 4) != 0;
+                }
+            }
+        }
+        g_fail += bad != 0;
+        std::printf("%-30s bf16_pre multi-tile/strided & width invariance (1..65): %s  %s\n", "prompt bf16_pre",
+                    bad ? "DIFFERS" : "bitwise", bad ? "FAIL" : "ok");
+        ck(cudaFree(d_k), "free");
+        ck(cudaFree(d_qb), "free");
+        ck(cudaFree(d_sb), "free");
+        ck(cudaFree(d_sa), "free");
+        ck(cudaFree(d_sr), "free");
+        ck(cudaFree(d_pbf), "free");
+    }
+
     {   // width invariance: a query's scores in a window of 1..8 rows are its scores alone (the window kernels differ by
         // width), at the session stride (10 layers' rows interleaved) and 129K cells
         const int L = 10, nq = 8;
@@ -357,6 +472,52 @@ int main(int argc, char** argv) {
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
             }
         }
+        // prompt BF16 scorer microbench at interleaved session stride: bf16 vs pooled_to_bf16 + bf16_pre
+        const int64_t pn = 256;
+        float* d_pq = dalloc<float>((size_t) pn * IQ * ID);
+        int32_t* d_pst = dalloc<int32_t>((size_t) pn * k::kStepCount);
+        float* d_psc = dalloc<float>((size_t) pn * mb);
+        uint16_t* d_pbf = dalloc<uint16_t>((size_t) mb * ID);
+        std::vector<float> pq((size_t) pn * IQ * ID);
+        for (auto& x : pq) x = nd(rng);
+        up(d_pq, pq);
+        for (int64_t ctx : {65536, 131072}) {
+            const int64_t nbid = ctx / R;
+            std::vector<int32_t> pst((size_t) pn * k::kStepCount, 0);
+            for (int64_t i = 0; i < pn; ++i) {
+                const int64_t nkv = ctx - pn + 1 + i;
+                pst[(size_t) i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+                pst[(size_t) i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
+                pst[(size_t) i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
+            }
+            up(d_pst, pst);
+            k::qsa_pooled_to_bf16(d_k, ps, nbid, S_, d_pbf, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            const double flops = 2.0 * (double) pn * IQ * (double) nbid * ID;
+            const double conv_bytes = (double) nbid * ID * (4.0 + 2.0);
+            for (int cold = 0; cold < 2; ++cold) {
+                const double us_bf = time_us(st, iters, cold ? flush : nullptr, flush_n, [&] {
+                    k::qsa_block_scores_bf16(d_k, ps, d_dead, d_pq, d_pst, pn, mb, S_, d_psc, st, nbid + 1);
+                });
+                const double us_conv = time_us(st, iters, cold ? flush : nullptr, flush_n, [&] {
+                    k::qsa_pooled_to_bf16(d_k, ps, nbid, S_, d_pbf, st);
+                });
+                const double us_pre = time_us(st, iters, cold ? flush : nullptr, flush_n, [&] {
+                    k::qsa_block_scores_bf16_pre(d_pbf, d_dead, d_pq, d_pst, pn, mb, S_, d_psc, st, nbid);
+                });
+                std::printf("bench prompt bf16     %3lld rows, %6lld cells, keys %-5s: %7.2f us/call, %.1f TFLOP/s\n",
+                            (long long) pn, (long long) ctx, cold ? "cold" : "warm", us_bf, flops / us_bf / 1e6);
+                std::printf("bench pooled_to_bf16           %6lld cells, keys %-5s: %7.2f us/call, %.0f GB/s\n",
+                            (long long) ctx, cold ? "cold" : "warm", us_conv, conv_bytes / us_conv / 1e3);
+                std::printf("bench prompt bf16_pre %3lld rows, %6lld cells, keys %-5s: %7.2f us/call, %.1f TFLOP/s (%.2fx)\n",
+                            (long long) pn, (long long) ctx, cold ? "cold" : "warm", us_pre, flops / us_pre / 1e6,
+                            us_bf / us_pre);
+            }
+        }
+        ck(cudaFree(d_pq), "free");
+        ck(cudaFree(d_pst), "free");
+        ck(cudaFree(d_psc), "free");
+        ck(cudaFree(d_pbf), "free");
     }
     std::printf("qsa_scores_parity: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;

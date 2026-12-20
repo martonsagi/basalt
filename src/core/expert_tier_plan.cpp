@@ -47,8 +47,22 @@ bool ExpertTier::bulk_place(int layer, int e) {
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
-        ce != cudaSuccess) {
+    const uint8_t* src = blob_of(layer, e);
+    cudaError_t ce = cudaSuccess;
+    if (!sparse_down_) {
+        ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, copy_stream_);
+    } else {
+        const size_t down_off = fmt_[(size_t) layer].down_off;
+        const size_t down_bytes = (size_t) bytes - down_off;
+        ce = cudaMemcpyAsync(dst, src, down_off, cudaMemcpyHostToDevice, copy_stream_);
+        if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(sparse_down_copy_scratch_, src + down_off, down_bytes, cudaMemcpyHostToDevice, copy_stream_);
+        if (ce == cudaSuccess) {
+            unpermute_mxfp4_down_gpu(sparse_down_copy_scratch_, dst + down_off, s_.n_embd, s_.n_ff, copy_stream_);
+            ce = cudaGetLastError();
+        }
+    }
+    if (ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
         bulk_submit_failed_ = true;
         return false;
@@ -680,7 +694,7 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, uint64_t held_by_caches) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (lent_bytes_) {
@@ -710,10 +724,17 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
-        if (!ok || !all)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                              (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                              ok ? "" : ": ", e.c_str());
+        if (!ok || !all) {
+            const int64_t taken = cache_.mapped_bytes() - mapped;
+            const double took_gib = (double) taken / 1073741824.0, lent_gib = (double) lent / 1073741824.0;
+            const long long free_mib = (long long) (free_b >> 20);
+            if (ok && core::policy::short_for_caches((uint64_t) lent, (uint64_t) taken, held_by_caches))
+                basalt::log::info(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free): the caches hold the rest",
+                                  took_gib, lent_gib, free_mib);
+            else
+                basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s", took_gib,
+                                  lent_gib, free_mib, ok ? "" : ": ", e.c_str());
+        }
         if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }

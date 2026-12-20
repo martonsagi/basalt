@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/vhead_policy.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -17,6 +18,8 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -31,6 +34,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -40,11 +44,16 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
-// The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
+// The positions of the first conversation whose cells the start keeps free beside the expert tier. The rest of a long
+// context's cells map as the conversation grows, out of the tier's slots when the card is short (Session::ensure).
+constexpr int64_t kFirstPositions = 65536;
+// The tier's admission and eviction policy (core::ExpertTierSpec): smooth 64-token half-life heat with
+// relative+additive hysteresis so hot experts stay distinguishable without 4-bit saturation and topic shifts adapt fast.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
-constexpr int kVictimHalfLife = 256;
-constexpr int kAdmitMargin = 2;
+constexpr int kVictimHalfLife = 64;
+constexpr float kAdmitRatio = 1.25f;
+constexpr float kAdmitFloor = 1.0f;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
 // layers route more widely and miss far more often (at equal copies layers 0-5 give 43% of the CPU's expert work). Derived
 // from plain decode routing traces of coding, tool-call, document and chat prompts (not the bench fixtures): per layer, the
@@ -201,7 +210,10 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
     cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
-    kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
+    auto* dst = const_cast<uint8_t*>(dhead_.w) + at * rb;
+    const int32_t* src = dctx_ids_ + (at - dbase_);
+    if (head_.tiled) kernels::native_mxfp8_gather_tiles(head_.w, (int) head_.K, src, (int) k, dst, s);
+    else kernels::gather_rows(head_.w, rb, src, k, dst, s);
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
@@ -469,6 +481,31 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
+    // Two-stage MXFP8 verify-head 2-bit proxy (allocated before open_tier only when at least 512 MiB remain for the
+    // expert tier above need + reserve, so --max-context is never refused and tight cards are never starved).
+    {
+        VheadProxyBudget vb;
+        vb.head_supported = basalt::kernels::mx_vhead_supported((int) E, (int) V, 1);
+        vb.free_bytes = free_b;
+        vb.need_bytes = need;
+        vb.reserve_bytes = (uint64_t) reserve.mib * kMiB;
+        vb.tier_headroom_bytes = 512ull * kMiB;
+        vb.proxy_bytes = vb.head_supported ? basalt::kernels::mx_vproxy_bytes((int) E, V) : 0;
+        vb.ws_bytes = vb.head_supported ? basalt::kernels::mx_vhead_scratch_bytes() : 0;
+        if (vhead_proxy_fits(vb)) {
+            void* vp = device_buf(vb.proxy_bytes);
+            void* ws = vp ? device_buf(vb.ws_bytes) : nullptr;
+            if (vp && ws) {
+                head_vproxy_ = vp;
+                vhead_ws_ = ws;
+                free_b -= vb.proxy_bytes + vb.ws_bytes;
+                basalt::log::info("basalt mistral5", "verify head: a 2-bit copy of its %lld rows, %.0f MiB",
+                                  (long long) V, (double) vb.proxy_bytes / (double) kMiB);
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
     if (!open_tier(req, sz, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -492,6 +529,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
     s.name = "mistral5";
+    s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
@@ -535,7 +573,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
+    s.admit_ratio = kAdmitRatio;
+    s.admit_floor = kAdmitFloor;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
@@ -556,6 +595,48 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
+}
+
+uint64_t Mistral5Model::caches_held() const {
+    const std::lock_guard<std::mutex> lk(kv_pool_.mu);
+    return kv_pool_.pool.budget() - kv_pool_.pool.free();
+}
+
+// After the load and initial draft gather, the window's score buffer is free until the first session starts.
+void Mistral5Model::tile_weights() {
+    const char* env = std::getenv("BASALT_MISTRAL5_TILE");
+    const bool disabled = env && env[0] == '0' && env[1] == '\0';
+    if (disabled) return;
+    const Work& w = batch().solo;
+    int packed = 0;
+    auto pack = [&](Mx8& m) {
+        if (m.rows < 3072 || m.K < 1536 || m.tiled) return;
+        m.tiled = kernels::native_mxfp8_pack_tiles(const_cast<uint8_t*>(m.w), (int) m.K, (int) m.rows, w.scores,
+                                                  (size_t) w.score_cap * sizeof(float), stream_);
+        if (m.tiled) ++packed;
+    };
+    auto shared = [&](SdsaWeights& s, MoeWeights& e) {
+        pack(s.qkv);
+        pack(s.out);
+        pack(s.idx_q);
+        pack(e.sh_up);
+        pack(e.sh_down);
+    };
+    for (auto& b : blocks_) {
+        pack(b.gdp.in);
+        pack(b.gdp.out);
+        pack(b.up);
+        pack(b.down);
+        shared(b.sdsa, b.moe);
+    }
+    if (mtp_) {
+        pack(mtp_w_.eh);
+        shared(mtp_w_.sdsa, mtp_w_.moe);
+    }
+    // The drafter's exact rescore and #3508 verify head proxy read ordinary rows.
+    if ((!mtp_ || dmap_) && !head_vproxy_) pack(head_);
+    if (auto e = cudaStreamSynchronize(stream_); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    if (packed) basalt::log::info("basalt mistral5", "packed %d dense MXFP8 matrices into 16x512 tiles", packed);
 }
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
@@ -589,7 +670,26 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
+    if (head_vproxy_ && vhead_ws_) {
+        if (cudaMemset(vhead_ws_, 0, basalt::kernels::mx_vhead_scratch_bytes()) != cudaSuccess) {
+            cudaGetLastError();
+            head_vproxy_ = nullptr;
+            vhead_ws_ = nullptr;
+        } else {
+            basalt::kernels::mx_vproxy_pack(head_.w, (int) pack_.geo.n_embd, head_.rows, head_vproxy_, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                head_vproxy_ = nullptr;
+                vhead_ws_ = nullptr;
+            }
+        }
+    }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    try {
+        tile_weights();
+    } catch (const std::exception& e) {
+        return {model::Status::Error, std::string("mistral5: packing MXFP8 weights: ") + e.what()};
+    }
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

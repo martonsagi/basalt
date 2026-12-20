@@ -222,6 +222,42 @@ void decode(int rows, int window, int pos0) {
     check(h4 == h16, what);
     std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
     check(h4 == h1, what);
+    // the rows as a batch of two windows over the same cells, split on a multiple of 4 rows and off it: each row's bits alone
+    for (const int sp : {4 * (rows / 8), rows / 2 | 1}) {
+        if (sp <= 0 || sp >= rows) continue;
+        mg::Attn b = a;
+        b.kv.c[1] = b.kv.c[0], b.kv.at.n = 2, b.kv.at.row0[0] = 0, b.kv.at.row0[1] = sp, b.kv.at.row0[2] = rows, b.act = a16;
+        mg::attn_decode(b, rows, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::snprintf(what, sizeof what, "decode NVFP4 a batch of %d + %d rows == alone: window %d pos %d", sp, rows - sp, window, pos0);
+        check(down(a16, on) == h1, what);
+    }
+    // a tree window (two branches from its first row, its keys from the window on in their ancestors' cells): each row's
+    // bits alone with its own key table
+    if (rows >= 4 && window == 0) {
+        const int half = rows / 2;
+        std::vector<int32_t> tab((size_t) rows * mg::kTreeSlots), tp(rows);
+        for (int r = 0; r < rows; ++r) {
+            const int depth = r < half ? r : r - half + 1;
+            tp[(size_t) r] = pos0 + depth, tab[(size_t) r * mg::kTreeSlots] = pos0;
+            for (int j = 0; j < mg::kTreeSlots - 1; ++j)
+                tab[(size_t) r * mg::kTreeSlots + 1 + j] = pos0 + (j > depth ? r : r < half || j == 0 ? j : half - 1 + j);
+        }
+        int32_t *dt = up(tab), *dtp = up(tp);
+        mg::Attn t = a;
+        t.pos = dtp, t.tree = dt, t.act = a16;
+        mg::attn_decode(t, rows, nullptr);
+        for (int r = 0; r < rows; ++r) {
+            mg::Attn o = t;
+            o.q = dq + (size_t) r * H * HD, o.pos = dtp + r, o.gate = dg + (size_t) r * H * HD, o.tree = dt + (size_t) r * mg::kTreeSlots;
+            o.act = one + (size_t) r * H * HD;
+            mg::attn_decode(o, 1, nullptr);
+        }
+        ck(cudaDeviceSynchronize());
+        std::snprintf(what, sizeof what, "decode NVFP4 a tree window's rows == alone: rows %d pos %d", rows, pos0);
+        check(down(a16, on) == down(one, on), what);
+        cudaFree(dt), cudaFree(dtp);
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
         cudaFree(t);
@@ -291,6 +327,59 @@ void prompt(int64_t pos0, int rows) {
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 
+
+// ---- staged global prompt attention matches inline conversion bit for bit on strided pooled caches (I8, N4, F8)
+void prompt_staged_bitwise(mg::KvType kt, const char* label) {
+    constexpr int64_t pos0 = 4096, rows = 256, cap = pos0 + rows;
+    const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
+    const int64_t stride = cb * 26;   // interleaved K+V stride across 13 global layers
+    std::mt19937 g(313 + (unsigned) kt);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    std::uniform_int_distribution<int> bd(1, 254);
+    std::vector<float> q((size_t) rows * H * HD), gate(q.size());
+    for (float& t : q) t = nd(g);
+    for (float& t : gate) t = nd(g);
+    std::vector<uint8_t> kc((size_t) cap * stride, 0xA5), vc((size_t) cap * stride, 0x5A);
+    for (int64_t c = 0; c < cap; ++c) {
+        uint8_t* kp = kc.data() + (size_t) c * stride;
+        uint8_t* vp = vc.data() + (size_t) c * stride;
+        for (int64_t i = 0; i < cb; ++i) kp[i] = (uint8_t) bd(g), vp[i] = (uint8_t) bd(g);
+        if (kt == mg::KvType::I8) {
+            const uint16_t sc = __half_as_ushort(__float2half(0.02f));
+            auto* sk = reinterpret_cast<uint16_t*>(kp + KV * HD);
+            auto* sv = reinterpret_cast<uint16_t*>(vp + KV * HD);
+            for (int i = 0; i < KV * (HD / mg::kKvGroup); ++i) sk[i] = sv[i] = sc;
+        } else if (kt == mg::KvType::N4) {
+            uint8_t* sk = kp + KV * (HD / 2);
+            uint8_t* sv = vp + KV * (HD / 2);
+            for (int i = 0; i < KV * (HD / mg::kKvGroup4); ++i) sk[i] = sv[i] = 0x20;
+        }
+    }
+    float *dq = up(q), *dg = up(gate), *dout_s = nullptr, *dout_i = nullptr;
+    uint8_t *dk = up(kc), *dv = up(vc);
+    ck(cudaMalloc(&dout_s, q.size() * 4));
+    ck(cudaMalloc(&dout_i, q.size() * 4));
+    mg::AttnPrompt a;
+    a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout_s;
+    a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
+    a.kv_type = kt;
+    a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap, a.kv.cs = a.kv.vcs = stride;
+    mg::attn_prompt(a, (int) rows, nullptr);   // staged path (rows >= 128, cells >= 4096)
+    for (int r = 0; r < (int) rows; r += 16) {
+        mg::AttnPrompt o = a;
+        o.q = dq + (size_t) r * H * HD, o.pos0 = pos0 + r, o.gate = dg + (size_t) r * H * HD;
+        o.out = dout_i + (size_t) r * H * HD;
+        mg::attn_prompt(o, 16, nullptr);   // inline path (rows < 128)
+    }
+    ck(cudaDeviceSynchronize());
+    const std::vector<float> os = down(dout_s, q.size()), oi = down(dout_i, q.size());
+    const bool eq = std::memcmp(os.data(), oi.data(), q.size() * sizeof(float)) == 0;
+    char what[96];
+    std::snprintf(what, sizeof what, "prompt staged == inline bitwise on strided cache (%s)", label);
+    check(eq, what);
+    for (void* t : {(void*) dq, (void*) dg, (void*) dout_s, (void*) dout_i, (void*) dk, (void*) dv}) cudaFree(t);
+}
+
 }  // namespace
 
 int main() {
@@ -306,6 +395,9 @@ int main() {
     prompt(0, 200);
     prompt(2048, 300);
     prompt(3000, 777);
+    prompt_staged_bitwise(mg::KvType::I8, "int8");
+    prompt_staged_bitwise(mg::KvType::N4, "nvfp4");
+    prompt_staged_bitwise(mg::KvType::F8, "fp8");
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
     return fails ? 1 : 0;
 }
