@@ -60,6 +60,7 @@ struct Product {
     int64_t w_rows = 0, w_cols = 0;     ///< w_rows a multiple of 128, w_cols a multiple of 128
     int n = 0;                          ///< number of experts (<= 1024)
     const void* act = nullptr;          ///< MXFP8 activation planes (act_bytes(act_rows, w_cols))
+    const void* act_scales = nullptr;   ///< optional separate scales plane; null uses act + scale_off(act_rows, w_cols)
     int64_t act_rows = 0;               ///< rows in `act` (tokens for GATHER, pairs otherwise)
     const int32_t* bounds = nullptr;    ///< [n + 1] expert row bounds
     const int32_t* blk_off = nullptr;   ///< [n + 1]: plan_blocks (128-row blocks), or plan_blocks_w4 (96-row) for w_mxfp4

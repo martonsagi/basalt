@@ -855,7 +855,7 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st) {
+                     int64_t max_pairs, float* out, cudaStream_t st, const void* xq_lat_scales) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
@@ -865,6 +865,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.w_cols = LT;
     up.n = NE;
     up.act = xq_lat;
+    up.act_scales = xq_lat_scales;
     up.act_rows = lat_rows;
     up.bounds = b.bounds;
     up.blk_off = b.blk;
@@ -876,6 +877,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.relu2_cap = g.clamp;
     mx::run(up, st);
     mx::Product dn = up;
+    dn.act_scales = nullptr;
     dn.relu2_act = nullptr;
     dn.blobs = dn_blobs;
     dn.w_rows = LT;
