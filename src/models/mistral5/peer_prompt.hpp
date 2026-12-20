@@ -63,14 +63,16 @@ private:
         float* rw = nullptr;
         ExpertBufs eb;
         float* ex_rows = nullptr;
-        float* partial = nullptr;
+        void* partial = nullptr;
     };
 
     void free_read_bufs();
     uint64_t peer_bytes(int rows, int sub_rows) const;
+    size_t partial_elem_bytes() const { return bf16_out_ ? sizeof(uint16_t) : sizeof(float); }
 
     Mistral5Model& m_;
     bool eligible_ = false;
+    bool bf16_out_ = false;
     bool active_ = false;
     int rows_ = 0;
     int last_layer_ = -1;
@@ -82,7 +84,7 @@ private:
     uint8_t* is_peer_dev_ = nullptr;
     int32_t* ids_local_ = nullptr;
     int32_t* ids_peer_ = nullptr;
-    float* partial_main_ = nullptr;
+    void* partial_main_ = nullptr;
     uint8_t* host_bounce_ = nullptr;
 
     std::vector<uint8_t> is_peer_host_;

@@ -64,9 +64,15 @@ void split_expert_ids(const int32_t* ids, const uint8_t* is_peer, int n_pairs, i
 /// partial[r] = sum_{j: ids[r*k+j] >= 0} w[r][j] * e[r * k + j]: peer-side weighted reduction before transfer.
 void latent_partial_sum(const float* e, const int32_t* ids, const float* w, int rows, int k, int width, float* partial,
                         void* stream);
+/// partial[r] = bf16(sum_{j: ids[r*k+j] >= 0} w[r][j] * e[r * k + j]): BF16 peer-side weighted reduction.
+void latent_partial_sum_bf16(const float* e, const int32_t* ids, const float* w, int rows, int k, int width,
+                             uint16_t* partial, void* stream);
 /// out[r] = rms(sum_{j: ids_local[r*k+j] >= 0} w[r][j] * e[r * k + j] + partial[r]) * norm.
 void latent_combine_add(const float* e, const int32_t* ids_local, const float* w, const float* partial, int rows, int k,
                         int width, const float* norm, float eps, float* out, void* stream);
+/// out[r] = rms(sum_{j: ids_local[r*k+j] >= 0} w[r][j] * e[r * k + j] + float(partial[r])) * norm.
+void latent_combine_add_bf16(const float* e, const int32_t* ids_local, const float* w, const uint16_t* partial,
+                             int rows, int k, int width, const float* norm, float eps, float* out, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
