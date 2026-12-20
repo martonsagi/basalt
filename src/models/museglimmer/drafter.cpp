@@ -50,6 +50,9 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     if (main_) {
         int dev = 0;
         cudaGetDevice(&dev);
+        // Wait for the previous tap projection only before overwriting main_->dact_, so GPU 1 keeps running
+        // layers 38-49 and 50-51 while GPU 0 runs project_tap() in parallel.
+        if (tap_pending_) cudaStreamWaitEvent(st, tap_used_, 0);
         cudaMemcpyPeerAsync(main_->dact_, m_->device(), dact_, dev, (size_t) rows * E * sizeof(uint16_t), st);
         cudaEventRecord(tap_sent_, st);
         {
@@ -58,7 +61,7 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
             main_->project_tap(j, rows, main_st_);
             cudaEventRecord(tap_used_, main_st_);
         }
-        cudaStreamWaitEvent(st, tap_used_, 0);
+        tap_pending_ = true;
         return;
     }
     project_tap(j, rows, st);
