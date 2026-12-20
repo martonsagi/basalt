@@ -43,6 +43,8 @@ struct SplitShared {
     /// the rows come back, in j order); else null.
     std::vector<float*> tap;
     uint32_t* ret_flag = nullptr;
+    bool p2p_decode = false;               ///< payloads written directly into receiver device VRAM (flags stay mapped)
+    std::vector<void*> dev_bufs;           ///< device allocations on cards[0] for ret and tap when p2p_decode
     std::vector<void*> host;               ///< the page-locked allocations
     /// The batch windows' graphs (one a card) by composition: a split runs its windows itself (BatchSession::batch_captured).
     model::GraphLru<std::vector<core::CapturedGraph>> batch{128};
