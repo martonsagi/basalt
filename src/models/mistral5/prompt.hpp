@@ -199,7 +199,7 @@ private:
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
-    static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
+    static constexpr int kPassChunks = 6;   // up to 6 chunks a pass (fits in spare VRAM; stops checked every kStopEvery blocks)
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
