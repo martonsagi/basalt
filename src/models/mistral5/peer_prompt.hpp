@@ -45,15 +45,19 @@ public:
 private:
     static constexpr int kMaxSubRows = 4096;
     static constexpr int kMinSubRows = 512;
+    static constexpr int kMaxSubBatches = 32;   // 16384 / 512
     static constexpr size_t kPeerMargin = 128ull << 20;
 
     struct Card {
         int device = -1;
         bool supported = false;
+        bool peer_in = false;
         bool peer_out = false;
         int sub_rows = 0;
         cudaStream_t st = nullptr;
+        cudaStream_t out_st = nullptr;
         cudaEvent_t done = nullptr;
+        cudaEvent_t sub_done[kMaxSubBatches] = {};
         std::vector<void*> bufs;
         const unsigned long long* up_ptrs = nullptr;
         const unsigned long long* dn_ptrs = nullptr;
@@ -73,6 +77,8 @@ private:
     Mistral5Model& m_;
     bool eligible_ = false;
     bool bf16_out_ = false;
+    bool pipe_out_ = true;
+    bool p2p_in_ = true;
     bool active_ = false;
     int rows_ = 0;
     int last_layer_ = -1;
