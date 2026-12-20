@@ -111,6 +111,9 @@ public:
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    /// Same as bf16(), using caller-provided BF16 scratch `tmp_act` instead of act_.
+    void bf16_with_buf(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
+                       uint16_t* tmp_act, cudaStream_t st);
     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
@@ -122,6 +125,11 @@ public:
     /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
     void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
                  cudaStream_t st);
+    /// True when peer prompt overlap (defer combine+lat_up past mixer/ffn) is active and buffer-safe.
+    bool peer_overlap() const;
+    bool peer_has_layer(int l) const;
+    void experts_sum_local(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st);
+    void combine_deferred(int l, int rows, const float* norm, float eps, float* latn, cudaStream_t st);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
