@@ -78,6 +78,10 @@ bool PeerPrompt::init(std::string& err) {
         err = "cannot create peer prompt streams/events";
         return false;
     }
+    if (const char* env = std::getenv("BASALT_MISTRAL5_PEER_BF16"); env && env[0] == '0' && env[1] == '\0')
+        bf16_out_ = false;
+    else
+        bf16_out_ = true;
     eligible_ = any_supported;
     return true;
 }
@@ -92,7 +96,7 @@ uint64_t PeerPrompt::peer_bytes(int rows, int sub_rows) const {
     sum += bk::moe_sort_scratch((int) P, g.n_expert) + 2ull * (g.n_expert + 1) * 4 + 3ull * P * 4;
     sum += mx::act_bytes(P, g.n_ff_exp);
     sum += (uint64_t) P * LT * sizeof(float);
-    sum += (uint64_t) R * LT * sizeof(float);
+    sum += (uint64_t) R * LT * partial_elem_bytes();
     return sum + (16ull << 20);
 }
 
@@ -222,7 +226,7 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
         c.eb.blk = (int32_t*) a((size_t) (NE + 1) * 4);
         c.eb.xq_h = a(mx::act_bytes(P, g.n_ff_exp));
         c.ex_rows = (float*) a((size_t) P * LT * sizeof(float));
-        c.partial = (float*) a((size_t) rows * LT * sizeof(float));
+        c.partial = a((size_t) rows * LT * partial_elem_bytes());
         if (!ok ||
             cudaMemcpyAsync((void*) c.up_ptrs, up_tables[ci].data(), up_tables[ci].size() * sizeof(void*),
                             cudaMemcpyHostToDevice, c.st) != cudaSuccess ||
@@ -241,7 +245,7 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
     is_peer_dev_ = (uint8_t*) am(is_peer_host_.size());
     ids_local_ = (int32_t*) am((size_t) rows * k * sizeof(int32_t));
     ids_peer_ = (int32_t*) am((size_t) rows * k * sizeof(int32_t));
-    partial_main_ = (float*) am((size_t) rows * LT * sizeof(float));
+    partial_main_ = am((size_t) rows * LT * partial_elem_bytes());
     if (!ok || cudaMemcpyAsync(is_peer_dev_, is_peer_host_.data(), is_peer_host_.size(), cudaMemcpyHostToDevice, main_st) !=
                    cudaSuccess) {
         cudaGetLastError();
@@ -251,7 +255,7 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
 
     // Separate pinned host regions for input (xq_lat + ids + rw) and output (partial) so transfers never alias.
     const size_t in_b = mx::act_bytes(rows, LT) + 2 * (size_t) rows * k * sizeof(int32_t);
-    const size_t out_b = (size_t) rows * LT * sizeof(float);
+    const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
     if (cudaHostAlloc((void**) &host_bounce_, in_b + out_b + 64, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         free_read_bufs();
@@ -260,9 +264,11 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
 
     rows_ = rows;
     active_ = true;
-    basalt::log::info("basalt mistral5", "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_out=%s)",
+    basalt::log::info("basalt mistral5",
+                      "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_out=%s, partial=%s)",
                       active_cards, cards_.size(), total_peer_experts, min_sub,
-                      cards_.empty() ? "no" : (cards_[0].peer_out ? "yes" : "no"));
+                      cards_.empty() ? "no" : (cards_[0].peer_out ? "yes" : "no"),
+                      bf16_out_ ? "bf16" : "fp32");
     return true;
 }
 
@@ -288,7 +294,7 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
 
     const size_t xq_b = mx::act_bytes(rows, LT);
     const size_t id_b = (size_t) rows * k * sizeof(int32_t);
-    const size_t out_b = (size_t) rows * LT * sizeof(float);
+    const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
     const size_t out_off = mx::act_bytes(rows_, LT) + 2 * (size_t) rows_ * k * sizeof(int32_t) + 64;
 
     uint8_t* h_xq = host_bounce_;
@@ -324,8 +330,13 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
         }
         expert_products(g, c.eb, c.up_ptrs + (size_t) l * NE, c.dn_ptrs + (size_t) l * NE, xq_in, n,
                         c.ids + (size_t) r0 * k, n, (int64_t) n * k, c.ex_rows, c.st);
-        latent_partial_sum(c.ex_rows, c.ids + (size_t) r0 * k, c.rw + (size_t) r0 * k, n, k, LT,
-                           c.partial + (size_t) r0 * LT, c.st);
+        if (bf16_out_) {
+            latent_partial_sum_bf16(c.ex_rows, c.ids + (size_t) r0 * k, c.rw + (size_t) r0 * k, n, k, LT,
+                                    (uint16_t*) c.partial + (size_t) r0 * LT, c.st);
+        } else {
+            latent_partial_sum(c.ex_rows, c.ids + (size_t) r0 * k, c.rw + (size_t) r0 * k, n, k, LT,
+                               (float*) c.partial + (size_t) r0 * LT, c.st);
+        }
     }
 
     if (c.peer_out) {
@@ -347,12 +358,18 @@ void PeerPrompt::combine(int l, const float* ex_rows, const float* rw, int rows,
     if (active_ && last_layer_ == l) {
         const int LT = g.n_latent, k = g.n_used;
         const size_t out_off = mx::act_bytes(rows_, LT) + 2 * (size_t) rows_ * k * sizeof(int32_t) + 64;
-        const size_t out_b = (size_t) rows * LT * sizeof(float);
+        const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
         cudaStreamWaitEvent(main_st, cards_[(size_t) last_card_].done, 0);
         if (!cards_[(size_t) last_card_].peer_out) {
             cudaMemcpyAsync(partial_main_, host_bounce_ + out_off, out_b, cudaMemcpyHostToDevice, main_st);
         }
-        latent_combine_add(ex_rows, ids_local_, rw, partial_main_, rows, k, LT, norm, eps, latn, main_st);
+        if (bf16_out_) {
+            latent_combine_add_bf16(ex_rows, ids_local_, rw, (const uint16_t*) partial_main_, rows, k, LT, norm, eps,
+                                    latn, main_st);
+        } else {
+            latent_combine_add(ex_rows, ids_local_, rw, (const float*) partial_main_, rows, k, LT, norm, eps, latn,
+                               main_st);
+        }
         last_layer_ = -1;
         last_card_ = -1;
     } else {
