@@ -47,11 +47,13 @@ constexpr uint64_t kModuleRoom = 256ull << 20;
 // The positions of the first conversation whose cells the start keeps free beside the expert tier. The rest of a long
 // context's cells map as the conversation grows, out of the tier's slots when the card is short (Session::ensure).
 constexpr int64_t kFirstPositions = 65536;
-// The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
+// The tier's admission and eviction policy (core::ExpertTierSpec): smooth 64-token half-life heat with
+// relative+additive hysteresis so hot experts stay distinguishable without 4-bit saturation and topic shifts adapt fast.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
-constexpr int kVictimHalfLife = 256;
-constexpr int kAdmitMargin = 2;
+constexpr int kVictimHalfLife = 64;
+constexpr float kAdmitRatio = 1.25f;
+constexpr float kAdmitFloor = 1.0f;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
 // layers route more widely and miss far more often (at equal copies layers 0-5 give 43% of the CPU's expert work). Derived
 // from plain decode routing traces of coding, tool-call, document and chat prompts (not the bench fixtures): per layer, the
@@ -571,7 +573,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
+    s.admit_ratio = kAdmitRatio;
+    s.admit_floor = kAdmitFloor;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops

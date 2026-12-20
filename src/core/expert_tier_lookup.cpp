@@ -115,7 +115,9 @@ void ExpertTier::settle() {
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
-    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
+    if (!heat_.empty())
+        core::policy::decay_heat(heat_.data(), heat_.size(), n_tokens, s_.victim_half_life);
+    else if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
@@ -123,7 +125,10 @@ void ExpertTier::begin_token(int n_tokens) {
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
-void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
+void ExpertTier::forget_use() {
+    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    std::fill(heat_.begin(), heat_.end(), 0.0f);
+}
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     land(layer);
@@ -148,7 +153,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
         map_.note(layer, e);
-        if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        if (!heat_.empty()) heat_[idx] += 1.0f;
+        else if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
         if (s >= 0) {
@@ -162,8 +168,12 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
-            lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
-                                            : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+            if (s_.admit_uses > 0) {
+                if (uses_[idx] < (uint16_t) s_.admit_uses) ++uses_[idx];
+                lk.again[i] = uses_[idx] >= (uint16_t) s_.admit_uses;
+            } else {
+                lk.again[i] = core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+            }
             ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
@@ -418,10 +428,13 @@ void ExpertTier::finish_cpu() {
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
     int32_t slot = -1;
     best = ~0ull;
+    float best_heat = 0.0f;
     uint16_t best_looks = 0;
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const size_t base = (size_t) layer * n_expert_;
+    const bool by_heat = !heat_.empty();
+    const bool by_looks = !looks_.empty();
     auto scan = [&](int64_t lo, int64_t n) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
@@ -430,7 +443,27 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             const int32_t o = owner_[(size_t) s];
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
-            if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
+            if (by_heat) {   // by continuous heat: empty first (tightest fit), and experts used in this lookup stay
+                if (!empty && st == tick_) continue;
+                const float h = empty ? 0.0f : heat_[base + o];
+                bool take = false;
+                if (slot < 0) take = true;
+                else if (empty != best_empty) take = empty;
+                else if (empty) take = cap < best_cap;
+                else if (h != best_heat) take = h < best_heat;
+                else if (h == 0.0f && cap != best_cap) take = cap < best_cap;
+                else if (st != best) take = st < best;
+                else take = cap < best_cap;
+                if (take) {
+                    best = st;
+                    best_heat = h;
+                    best_cap = cap;
+                    best_empty = empty;
+                    slot = (int32_t) s;
+                }
+                continue;
+            }
+            if (by_looks) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
                 const uint16_t lk = empty ? 0 : looks_[base + o];
                 bool take = false;
@@ -467,7 +500,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
         scan(base_lo_[(size_t) layer], live_n(layer));
     if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
-    if (slot < 0 && !looks_.empty()) best = tick_;
+    if (slot < 0 && (by_heat || by_looks)) best = tick_;
     return slot;
 }
 
@@ -499,6 +532,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
                            in_bytes, out_bytes});
     peer_owner_[(size_t) slot] = e;
+    if (!uses_.empty()) uses_[base + e] = 0;
     ++promoted_;
     return true;
 }
@@ -519,6 +553,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
+    if (!uses_.empty()) uses_[(size_t) layer * n_expert_ + e] = 0;
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
@@ -724,15 +759,22 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
-        if (s_.admit_margin > 0 && !looks_.empty()) {
+        if (!heat_.empty() || (s_.admit_margin > 0 && !looks_.empty())) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/false, best, need);
             if (vs < 0 || best == tick_) return false;
             const int32_t vo = owner_[(size_t) vs];
-            const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-            // Only protect warm slots (lv > 0): untouched slots after prompt/clear_looks() must warm immediately.
-            if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
+            // Only protect warm slots (lv > 0): untouched slots after prompt/forget_use() must warm immediately.
+            if (!heat_.empty()) {
+                const float lv = vo >= 0 ? heat_[(size_t) layer * n_expert_ + vo] : 0.0f;
+                if (lv > 0.0f && !core::policy::heat_admits(heat_[(size_t) layer * n_expert_ + lk.experts[i]], lv,
+                                                            s_.admit_ratio, s_.admit_floor))
+                    return false;
+            } else {
+                const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+                if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
+            }
         }
         return true;
     };
@@ -851,10 +893,44 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
+    const size_t base = (size_t) layer * n_expert_;
+    if (!heat_.empty()) {
+        int order[kMaxK];
+        int n_ord = 0;
+        for (int i = 0; i < lk.k; ++i) {
+            if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;
+            if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[base + lk.experts[i]]) : !lk.again[i]) continue;
+            order[n_ord++] = i;
+        }
+        if (n_ord > 1) {
+            // Admit the hottest misses first so they claim the coldest victims before lukewarm misses in the same window.
+            std::stable_sort(order, order + n_ord, [&](int a, int b) {
+                return heat_[base + lk.experts[a]] > heat_[base + lk.experts[b]];
+            });
+        }
+        for (int idx = 0; idx < n_ord; ++idx) {
+            const int i = order[idx];
+            uint64_t best = 0;
+            const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
+            const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
+            if (vs < 0 || best == tick_) {
+                if (peers_.empty()) continue;
+            } else {
+                const int32_t vo = owner_[(size_t) vs];
+                const float lv = vo >= 0 ? heat_[base + vo] : 0.0f;
+                // Only protect warm slots (lv > 0): empty or untouched post-forget_use() slots warm immediately.
+                if (lv > 0.0f && !core::policy::heat_admits(heat_[base + lk.experts[i]], lv, s_.admit_ratio, s_.admit_floor))
+                    continue;
+            }
+            if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
+                claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+        }
+        return;
+    }
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
+        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[base + lk.experts[i]]) : !lk.again[i]) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
@@ -864,8 +940,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
                 if (peers_.empty()) continue;
             } else {
                 const int32_t vo = owner_[(size_t) vs];
-                const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-                if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
+                const int lv = vo >= 0 ? looks_[base + vo] : 0;
+                if ((int) looks_[base + lk.experts[i]] < lv + s_.admit_margin) continue;
             }
         }
         if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
