@@ -42,6 +42,11 @@ PeerPrompt::~PeerPrompt() {
         if (c.done) cudaEventDestroy(c.done);
     }
     cudaSetDevice(main_dev);
+    if (in_copy_st_) {
+        cudaStreamSynchronize(in_copy_st_);
+        cudaStreamDestroy(in_copy_st_);
+    }
+    if (split_done_) cudaEventDestroy(split_done_);
     if (inputs_ready_) cudaEventDestroy(inputs_ready_);
 }
 
@@ -52,8 +57,10 @@ bool PeerPrompt::init(std::string& err) {
     if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
 
     const int main_dev = m_.device();
-    if (cudaEventCreateWithFlags(&inputs_ready_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "cannot create peer prompt sync event";
+    if (cudaEventCreateWithFlags(&inputs_ready_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&split_done_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&in_copy_st_, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "cannot create peer prompt sync stream/events";
         return false;
     }
 
@@ -343,18 +350,21 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
     uint8_t* h_rw = h_id ? h_id + id_b : nullptr;
     uint8_t* h_out = host_bounce_ ? host_bounce_ + out_off : nullptr;
 
-    // 1. Main GPU: split ids and transfer compact inputs (direct P2P when verified, else pinned host bounce).
+    // 1. Main GPU: split ids and transfer compact inputs (direct P2P on dedicated copy stream to overlap with local MoE).
     split_expert_ids(ids, is_peer_dev_ + (size_t) l * NE, rows * k, ids_local_, ids_peer_, main_st);
     if (c.peer_in) {
-        cudaMemcpyPeerAsync(c.xq_lat, c.device, xq_lat, main_dev, xq_b, main_st);
-        cudaMemcpyPeerAsync(c.ids, c.device, ids_peer_, main_dev, id_b, main_st);
-        cudaMemcpyPeerAsync(c.rw, c.device, rw, main_dev, id_b, main_st);
+        cudaEventRecord(split_done_, main_st);
+        cudaStreamWaitEvent(in_copy_st_, split_done_, 0);
+        cudaMemcpyPeerAsync(c.xq_lat, c.device, xq_lat, main_dev, xq_b, in_copy_st_);
+        cudaMemcpyPeerAsync(c.ids, c.device, ids_peer_, main_dev, id_b, in_copy_st_);
+        cudaMemcpyPeerAsync(c.rw, c.device, rw, main_dev, id_b, in_copy_st_);
+        cudaEventRecord(inputs_ready_, in_copy_st_);
     } else {
         cudaMemcpyAsync(h_xq, xq_lat, xq_b, cudaMemcpyDeviceToHost, main_st);
         cudaMemcpyAsync(h_id, ids_peer_, id_b, cudaMemcpyDeviceToHost, main_st);
         cudaMemcpyAsync(h_rw, rw, id_b, cudaMemcpyDeviceToHost, main_st);
+        cudaEventRecord(inputs_ready_, main_st);
     }
-    cudaEventRecord(inputs_ready_, main_st);
 
     // 2. Peer GPU: compute peer experts directly from peer VRAM, reduce to [rows][LT], and pipeline return copies.
     cudaSetDevice(c.device);

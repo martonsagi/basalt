@@ -97,6 +97,8 @@ private:
     int last_card_ = -1;
 
     cudaEvent_t inputs_ready_ = nullptr;
+    cudaEvent_t split_done_ = nullptr;
+    cudaStream_t in_copy_st_ = nullptr;
     std::vector<Card> cards_;
     std::vector<void*> main_bufs_;
     uint8_t* is_peer_dev_ = nullptr;
