@@ -35,15 +35,24 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, stop);
             const bool kv_only = at + n < stop;
+            const int64_t next_at = at + n;
+            const int next_rem = r.n_tokens - (t0 + n);
+            const int next_n = next_rem > 0 ? (int) std::min<int64_t>(next_rem, (next_at / kChunk + 1) * kChunk - next_at) : 0;
+            const bool next_is_prompt = next_n > 0 && ((next_at + next_n - 1) % kChunk >= kRows);
+            const bool drain = !next_is_prompt || drafted || !kv_only;
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, drain);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only);
             } catch (const std::exception& e) {
+                if (m_.cut().split()) split_sync();
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps);
             else if (ds_) note_skip(*ds_, at, n);
-            if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+            if (!check(err)) {
+                if (m_.cut().split()) split_sync();
+                return {model::Status::Error, "museglimmer: " + err};
+            }
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
@@ -68,6 +77,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             r.progress(t0);
         }
     }
+    if (m_.cut().split() && !split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
     stale_ = false;
     return {};

@@ -25,6 +25,7 @@ SplitShared::~SplitShared() {
     for (Card& c : cards) {
         const core::OnDevice on(c.dev);
         c.sh.reset();
+        if (c.copied_in) cudaEventDestroy(c.copied_in);
         if (c.done) cudaEventDestroy(c.done);
         if (c.stream) cudaStreamDestroy(c.stream);
     }
@@ -55,9 +56,10 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         if (c == 0) continue;
-        if (cudaStreamCreateWithFlags(&cd.stream, cudaStreamNonBlocking) != cudaSuccess) {
+        if (cudaStreamCreateWithFlags(&cd.stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&cd.copied_in, cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
-            err = "cannot create a stream on CUDA" + std::to_string(cd.dev);
+            err = "cannot create a stream or event on CUDA" + std::to_string(cd.dev);
             return false;
         }
         cd.sh = std::make_unique<Shared>();
@@ -100,7 +102,9 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             direct = can_reach(cards[(size_t) m.card_of(kTapLayers[j])].dev, cards[0].dev);
         }
     }
-    const size_t bytes = direct ? flags : flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * act;
+    const char* pipe_env = std::getenv("BASALT_GLIMMER_SPLIT_PIPE");
+    pipe_prompt = !(pipe_env && pipe_env[0] == '0' && pipe_env[1] == '\0');
+    const size_t bytes = direct ? flags : flags + (size_t) (n - 1) * (x + act) + act + (size_t) taps * act;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -131,7 +135,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         }
         const core::OnDevice on(cards[0].dev);
         bool ok = true;
-        ret = static_cast<float*>(core::device_take(dev_bufs, x, ok));
+        ret = static_cast<uint16_t*>(core::device_take(dev_bufs, act, ok));
         for (int j = 0; j < kTaps; ++j)
             if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0)
                 tap[(size_t) j] = static_cast<uint16_t*>(core::device_take(dev_bufs, act, ok));
@@ -148,8 +152,8 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             h.act = reinterpret_cast<float*>(at + x);
             at += x + act;
         }
-        ret = reinterpret_cast<float*>(at);
-        at += x;
+        ret = reinterpret_cast<uint16_t*>(at);
+        at += act;
         for (int j = 0; j < kTaps; ++j)
             if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
                 tap[(size_t) j] = reinterpret_cast<uint16_t*>(at);
@@ -204,20 +208,19 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
             }
         }
     if (head <= 0) return;
-    const float* ret_in = sp.ret + (size_t) (rows - head) * E;
+    const void* head_act = sp.ret;
     if (!sp.p2p_decode) {
-        bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, ret_in, (int64_t) head * E, stream_);
-        ret_in = x.xn + (size_t) (rows - head) * E;
+        bk::copy_from_mapped(static_cast<float*>(x.act), reinterpret_cast<const float*>(sp.ret), (int64_t) head * E / 2, stream_);
+        head_act = x.act;
     }
     bk::PdlScope pdl(true, true);
-    wg::pack(ret_in, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head, head_act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
 // A later card: the rows of the card before it, its layers, the rows on to the next card or (the last) back to the main one.
-void Session::split_card_body(int card, int rows, int64_t full_keys, bool tree) {
+void Session::split_card_body(int card, int rows, int head, int64_t full_keys, bool tree) {
     SplitShared& sp = *sh_->split;
     SplitShared::Card& cd = sp.cards[(size_t) card];
     Shared& x = *cd.sh;
@@ -240,7 +243,10 @@ void Session::split_card_body(int card, int rows, int64_t full_keys, bool tree) 
         bk::copy_from_mapped(out.act, static_cast<const float*>(x.act), n / 2, st);
         bk::signal_flag(out.flag, 1, st);
     } else {
-        bk::copy_from_mapped(sp.ret, x.xn, n, st);
+        if (head > 0) {
+            wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.mlp, st);
+            bk::copy_from_mapped(reinterpret_cast<float*>(sp.ret), x.mlp, (int64_t) head * E / 2, st);
+        }
         bk::signal_flag(sp.ret_flag, 1, st);
     }
 }
@@ -282,7 +288,7 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
             const core::OnDevice on(m_.device_of(c));
             const cudaStream_t st = c > 0 ? sp.cards[(size_t) c].stream : stream_;
             if (!fresh[(size_t) c].begin(st, err)) return false;
-            if (c > 0) split_card_body(c, rows, full_keys, tree);
+            if (c > 0) split_card_body(c, rows, head, full_keys, tree);
             else split_main_body(rows, head, full_keys, logits, tree);
             if (!fresh[(size_t) c].end(st, err)) return false;
         }
@@ -299,9 +305,10 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card. `taps`: the drafter's
 // taps of the rows are taken, a later card's on the main card. `kv_only`: PromptPath::forward's, for the card of the
 // model's last layer; no card takes that layer's rows back.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool kv_only) {
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool kv_only, bool drain) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
+    const bool pipe = sp.pipe_prompt && !drain && !taps;
     if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), taps, kv_only);
     else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
     const PromptPath* prev = &sh_->prompt;
@@ -325,16 +332,23 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
             cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
         }
+        if (pipe) {
+            cudaEventRecord(cd.copied_in, cd.stream);
+            const core::OnDevice on_prev(before.dev);
+            cudaStreamWaitEvent(prev_st, cd.copied_in, 0);
+        }
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, taps, kv_only);
         prev = &p;
         prev_st = cd.stream;
     }
-    const SplitShared::Card& last = sp.cards.back();
-    {
-        const core::OnDevice on(last.dev);
-        cudaEventRecord(last.done, prev_st);
+    if (!pipe) {
+        const SplitShared::Card& last = sp.cards.back();
+        {
+            const core::OnDevice on(last.dev);
+            cudaEventRecord(last.done, prev_st);
+        }
+        cudaStreamWaitEvent(stream_, last.done, 0);
     }
-    cudaStreamWaitEvent(stream_, last.done, 0);
 }
 
 }  // namespace basalt::models::museglimmer

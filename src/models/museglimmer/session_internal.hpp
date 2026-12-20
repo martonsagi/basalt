@@ -227,9 +227,9 @@ private:
     // `tree`: a tree window's rows (forward): every card's layers read the key tables, each card from its own copy
     bool split_init(std::string& err);
     bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
-    void split_card_body(int card, int rows, int64_t full_keys, bool tree = false);
+    void split_card_body(int card, int rows, int head, int64_t full_keys, bool tree = false);
     void split_main_body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only, bool drain = true);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
