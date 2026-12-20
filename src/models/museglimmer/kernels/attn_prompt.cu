@@ -117,14 +117,13 @@ struct PromptArgs {
     int big, small, split;
 };
 
-constexpr int kConsumers = 7;   // a block's computing warps; 1 (fp16) or 2 (int8/E4M3/NVFP4) helpers fetch and convert
+constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3)
 
 // KF: the cache format (KvType); kKeys keys a tile, kStages fp16 tile stages, kRawStages raw ones (int8, E4M3)
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
-    static constexpr int kHelpers = kDirect ? 1 : 2;
-    static constexpr int kThreads = (kConsumers + kHelpers) * 32;
+    static constexpr int kThreads = (kConsumers + 1) * 32;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
@@ -160,7 +159,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     const SegKv cache = a.kv;
     const int t0 = kmin / kKeys, t1 = kmax / kKeys;
     if (tid == 0) {
-        for (int s = 0; s < kStages; ++s) bar_init(full + s, C::kDirect ? 1 : C::kHelpers * 32), bar_init(empty + s, active);
+        for (int s = 0; s < kStages; ++s) bar_init(full + s, C::kDirect ? 1 : 32), bar_init(empty + s, active);
         for (int s = 0; s < kRawStages; ++s) bar_init(rfull + s, 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
     }
@@ -186,10 +185,10 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         }
         return;
     }
-    if constexpr (!C::kDirect) if (wp >= kConsumers) {   // int8, E4M3, NVFP4: helper warp 0 fetches raw rows; all helper warps convert
-        const int hw = wp - kConsumers;
+    if constexpr (!C::kDirect) if (wp == kConsumers) {   // int8, E4M3: tile i's raw rows into raw stage i % kRawStages (lane
+                                                       // 0), converted into stage i % kStages by the warp
         const auto fetch = [&](int i) {
-            if (hw != 0 || lane != 0) return;
+            if (lane != 0) return;
             const int r = i % kRawStages, c0 = cell0(t0 + i);
             uint8_t* raw = sm + C::kRawAt + r * C::kRaw;
             bar_expect(rfull + r, C::kRaw);
@@ -246,12 +245,10 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             const int s = i % kStages, r = i % kRawStages;
             bar_wait(rfull + r, (unsigned) ((i / kRawStages) & 1));
             if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
-            convert(sm + C::kRawAt + r * C::kRaw, reinterpret_cast<__half*>(sm + s * C::kStage),
-                    hw * 32 + lane, C::kHelpers * 32);
-            bar_arrive(full + s);   // every helper lane: its rows written
+            convert(sm + C::kRawAt + r * C::kRaw, reinterpret_cast<__half*>(sm + s * C::kStage), lane, 32);
+            bar_arrive(full + s);   // every lane: its rows written
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // its reads of the raw stage before the refill
-            if constexpr (C::kHelpers > 1) asm volatile("bar.sync 1, %0;\n" ::"n"(C::kHelpers * 32) : "memory");
-            else __syncwarp();
+            __syncwarp();
             if (t0 + i + kRawStages <= t1) fetch(i + kRawStages);
         }
         return;
