@@ -29,10 +29,16 @@ PeerPrompt::~PeerPrompt() {
     for (Card& c : cards_) {
         if (c.device < 0) continue;
         cudaSetDevice(c.device);
+        if (c.out_st) {
+            cudaStreamSynchronize(c.out_st);
+            cudaStreamDestroy(c.out_st);
+        }
         if (c.st) {
             cudaStreamSynchronize(c.st);
             cudaStreamDestroy(c.st);
         }
+        for (cudaEvent_t& e : c.sub_done)
+            if (e) cudaEventDestroy(e);
         if (c.done) cudaEventDestroy(c.done);
     }
     cudaSetDevice(main_dev);
@@ -71,7 +77,10 @@ bool PeerPrompt::init(std::string& err) {
         any_supported = true;
         cudaSetDevice(c.device);
         ok = cudaStreamCreateWithFlags(&c.st, cudaStreamNonBlocking) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&c.out_st, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&c.done, cudaEventDisableTiming) == cudaSuccess;
+        for (cudaEvent_t& e : c.sub_done)
+            ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     }
     cudaSetDevice(main_dev);
     if (!ok) {
@@ -82,6 +91,10 @@ bool PeerPrompt::init(std::string& err) {
         bf16_out_ = false;
     else
         bf16_out_ = true;
+    if (const char* env = std::getenv("BASALT_MISTRAL5_PEER_PIPE"); env && env[0] == '0' && env[1] == '\0')
+        pipe_out_ = false;
+    if (const char* env = std::getenv("BASALT_MISTRAL5_PEER_P2P_IN"); env && env[0] == '0' && env[1] == '\0')
+        p2p_in_ = false;
     eligible_ = any_supported;
     return true;
 }
@@ -105,6 +118,7 @@ void PeerPrompt::free_read_bufs() {
     for (Card& c : cards_) {
         if (c.device < 0) continue;
         cudaSetDevice(c.device);
+        if (c.out_st) cudaStreamSynchronize(c.out_st);
         if (c.st) cudaStreamSynchronize(c.st);
         for (void* p : c.bufs) cudaFree(p);
         c.bufs.clear();
@@ -206,6 +220,7 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
         int can_peer = 0;
         c.peer_out = (cudaDeviceCanAccessPeer(&can_peer, c.device, main_dev) == cudaSuccess && can_peer != 0 &&
                       core::peer_copy_verified(main_dev, c.st));
+        c.peer_in = false;
         cudaGetLastError();
         min_sub = std::min(min_sub, sr);
 
@@ -240,6 +255,15 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
     }
 
     cudaSetDevice(main_dev);
+    bool need_bounce = false;
+    for (Card& c : cards_) {
+        if (!c.supported) continue;
+        int can_in = 0;
+        c.peer_in = p2p_in_ && (cudaDeviceCanAccessPeer(&can_in, main_dev, c.device) == cudaSuccess && can_in != 0 &&
+                                core::peer_copy_verified(c.device, main_st));
+        cudaGetLastError();
+        if (!c.peer_in || !c.peer_out) need_bounce = true;
+    }
     bool ok = true;
     const auto am = [&](size_t b) { return core::device_take(main_bufs_, b, ok); };
     is_peer_dev_ = (uint8_t*) am(is_peer_host_.size());
@@ -253,21 +277,25 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
         return false;
     }
 
-    // Separate pinned host regions for input (xq_lat + ids + rw) and output (partial) so transfers never alias.
-    const size_t in_b = mx::act_bytes(rows, LT) + 2 * (size_t) rows * k * sizeof(int32_t);
-    const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
-    if (cudaHostAlloc((void**) &host_bounce_, in_b + out_b + 64, cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
-        free_read_bufs();
-        return false;
+    // Separate pinned host regions for input (xq_lat + ids + rw) and output (partial) when P2P is unavailable.
+    if (need_bounce) {
+        const size_t in_b = mx::act_bytes(rows, LT) + 2 * (size_t) rows * k * sizeof(int32_t);
+        const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
+        if (cudaHostAlloc((void**) &host_bounce_, in_b + out_b + 64, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            free_read_bufs();
+            return false;
+        }
     }
 
     rows_ = rows;
     active_ = true;
     basalt::log::info("basalt mistral5",
-                      "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_out=%s, partial=%s)",
+                      "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_in=%s, p2p_out=%s, pipe=%s, partial=%s)",
                       active_cards, cards_.size(), total_peer_experts, min_sub,
+                      cards_.empty() ? "no" : (cards_[0].peer_in ? "yes" : "no"),
                       cards_.empty() ? "no" : (cards_[0].peer_out ? "yes" : "no"),
+                      pipe_out_ ? "yes" : "no",
                       bf16_out_ ? "bf16" : "fp32");
     return true;
 }
@@ -294,30 +322,41 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
 
     const size_t xq_b = mx::act_bytes(rows, LT);
     const size_t id_b = (size_t) rows * k * sizeof(int32_t);
-    const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
+    const size_t elem_b = partial_elem_bytes();
+    const size_t out_b = (size_t) rows * LT * elem_b;
     const size_t out_off = mx::act_bytes(rows_, LT) + 2 * (size_t) rows_ * k * sizeof(int32_t) + 64;
 
     uint8_t* h_xq = host_bounce_;
-    uint8_t* h_id = h_xq + xq_b;
-    uint8_t* h_rw = h_id + id_b;
-    uint8_t* h_out = host_bounce_ + out_off;
+    uint8_t* h_id = h_xq ? h_xq + xq_b : nullptr;
+    uint8_t* h_rw = h_id ? h_id + id_b : nullptr;
+    uint8_t* h_out = host_bounce_ ? host_bounce_ + out_off : nullptr;
 
-    // 1. Main GPU: split ids and DMA compact inputs (xq_lat + ids_peer + rw) to pinned host.
+    // 1. Main GPU: split ids and transfer compact inputs (direct P2P when verified, else pinned host bounce).
     split_expert_ids(ids, is_peer_dev_ + (size_t) l * NE, rows * k, ids_local_, ids_peer_, main_st);
-    cudaMemcpyAsync(h_xq, xq_lat, xq_b, cudaMemcpyDeviceToHost, main_st);
-    cudaMemcpyAsync(h_id, ids_peer_, id_b, cudaMemcpyDeviceToHost, main_st);
-    cudaMemcpyAsync(h_rw, rw, id_b, cudaMemcpyDeviceToHost, main_st);
+    if (c.peer_in) {
+        cudaMemcpyPeerAsync(c.xq_lat, c.device, xq_lat, main_dev, xq_b, main_st);
+        cudaMemcpyPeerAsync(c.ids, c.device, ids_peer_, main_dev, id_b, main_st);
+        cudaMemcpyPeerAsync(c.rw, c.device, rw, main_dev, id_b, main_st);
+    } else {
+        cudaMemcpyAsync(h_xq, xq_lat, xq_b, cudaMemcpyDeviceToHost, main_st);
+        cudaMemcpyAsync(h_id, ids_peer_, id_b, cudaMemcpyDeviceToHost, main_st);
+        cudaMemcpyAsync(h_rw, rw, id_b, cudaMemcpyDeviceToHost, main_st);
+    }
     cudaEventRecord(inputs_ready_, main_st);
 
-    // 2. Peer GPU: DMA inputs in, compute peer experts directly from peer VRAM, reduce to [rows][LT], DMA out.
+    // 2. Peer GPU: compute peer experts directly from peer VRAM, reduce to [rows][LT], and pipeline return copies.
     cudaSetDevice(c.device);
     cudaStreamWaitEvent(c.st, inputs_ready_, 0);
-    cudaMemcpyAsync(c.xq_lat, h_xq, xq_b, cudaMemcpyHostToDevice, c.st);
-    cudaMemcpyAsync(c.ids, h_id, id_b, cudaMemcpyHostToDevice, c.st);
-    cudaMemcpyAsync(c.rw, h_rw, id_b, cudaMemcpyHostToDevice, c.st);
+    if (!c.peer_in) {
+        cudaMemcpyAsync(c.xq_lat, h_xq, xq_b, cudaMemcpyHostToDevice, c.st);
+        cudaMemcpyAsync(c.ids, h_id, id_b, cudaMemcpyHostToDevice, c.st);
+        cudaMemcpyAsync(c.rw, h_rw, id_b, cudaMemcpyHostToDevice, c.st);
+    }
 
     const int sc_stride = LT >> 5;
-    for (int r0 = 0; r0 < rows; r0 += c.sub_rows) {
+    const bool pipe = pipe_out_ && c.out_st != nullptr && ((rows + c.sub_rows - 1) / c.sub_rows) <= kMaxSubBatches;
+    int sb = 0;
+    for (int r0 = 0; r0 < rows; r0 += c.sub_rows, ++sb) {
         const int n = std::min(c.sub_rows, rows - r0);
         const void* xq_in = c.xq_lat;
         if (n < rows) {
@@ -337,14 +376,31 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
             latent_partial_sum(c.ex_rows, c.ids + (size_t) r0 * k, c.rw + (size_t) r0 * k, n, k, LT,
                                (float*) c.partial + (size_t) r0 * LT, c.st);
         }
+        if (pipe) {
+            const size_t off_b = (size_t) r0 * LT * elem_b;
+            const size_t len_b = (size_t) n * LT * elem_b;
+            cudaEventRecord(c.sub_done[sb], c.st);
+            cudaStreamWaitEvent(c.out_st, c.sub_done[sb], 0);
+            if (c.peer_out) {
+                cudaMemcpyPeerAsync((uint8_t*) partial_main_ + off_b, main_dev, (const uint8_t*) c.partial + off_b,
+                                    c.device, len_b, c.out_st);
+            } else {
+                cudaMemcpyAsync(h_out + off_b, (const uint8_t*) c.partial + off_b, len_b, cudaMemcpyDeviceToHost,
+                                c.out_st);
+            }
+        }
     }
 
-    if (c.peer_out) {
-        cudaMemcpyPeerAsync(partial_main_, main_dev, c.partial, c.device, out_b, c.st);
+    if (pipe) {
+        cudaEventRecord(c.done, c.out_st);
     } else {
-        cudaMemcpyAsync(h_out, c.partial, out_b, cudaMemcpyDeviceToHost, c.st);
+        if (c.peer_out) {
+            cudaMemcpyPeerAsync(partial_main_, main_dev, c.partial, c.device, out_b, c.st);
+        } else {
+            cudaMemcpyAsync(h_out, c.partial, out_b, cudaMemcpyDeviceToHost, c.st);
+        }
+        cudaEventRecord(c.done, c.st);
     }
-    cudaEventRecord(c.done, c.st);
     cudaSetDevice(main_dev);
 
     last_layer_ = l;
