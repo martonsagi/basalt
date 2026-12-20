@@ -52,6 +52,12 @@ public:
     /// After layer l's router and latent projection (before the card's own experts): the choices and `x` (the latent rows)
     /// to the second card that holds layer l's experts, when the window runs card to card.
     void peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    /// True when layer l's card-to-card exchange uses compact q8_1 sends and GPU-1 partial reduction.
+    bool peer_compact(int l) const;
+    /// Compact card-to-card send: ids, rw, and pre-quantized q8_1 rows.
+    void peer_send_compact(int l, int rows, const int32_t* ids, const float* rw, const void* exq, cudaStream_t stream);
+    /// Layer l's peer link (valid when peer_compact(l) is true).
+    PeerLink peer_link(int l) const;
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
     /// rows). The router has already written the choices into this layer's log.
     void ring(int l, int rows, const float* x, cudaStream_t stream);

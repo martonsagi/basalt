@@ -16,6 +16,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -273,7 +274,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         prompt_->experts(mw.layer, w.lat, w.ids, w.rw, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
-        decode_own(w, mw, rows, ids);
+        decode_own(w, mw, rows, ids, ring && m_.experts()->peer_compact(mw.layer));
     }
 }
 
@@ -285,8 +286,15 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    if (prompt_rows(rows)) prompt_->combine(mw.layer, w.ex_rows, w.rw, rows, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    else latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (prompt_rows(rows)) {
+        prompt_->combine(mw.layer, w.ex_rows, w.rw, rows, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    } else if (ring && m_.experts()->peer_compact(mw.layer)) {
+        const PeerLink lk = m_.experts()->peer_link(mw.layer);
+        latent_combine_peer(w.ex_rows, m_.experts()->choices(mw.layer, rows), lk.has, w.rw, lk.partial, rows, k, LT,
+                            mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    } else {
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 
@@ -303,7 +311,12 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
-    if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
+    if (ring && ex.peer_compact(mw.layer)) {
+        bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+        ex.peer_send_compact(mw.layer, rows, ids, w.rw, w.exq, stream_);
+    } else if (ring) {
+        ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
+    }
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
@@ -312,10 +325,10 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     return ids;
 }
 
-void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
+void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids, bool prequant) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+    if (!prequant) bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
     bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
@@ -375,7 +388,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
         // and project the routed rows on their own stream while the mixer writes its update.
-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
+        static const bool peer_sdsa_overlap = [] {
+            const char* e = std::getenv("BASALT_MISTRAL5_PEER_SDSA_OVERLAP");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && (!m_.experts()->peer() || peer_sdsa_overlap);
         const auto finish = [&] {
             Mx8 warm;
             if (bi + 1 < blocks.size()) {
@@ -403,12 +420,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
                 // still covers everything before it
                 const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true);
+                const bool prequant = m_.experts()->peer_compact(b.moe.layer);
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
                 {
                     const bk::PdlScope pdl(true, true);
-                    decode_own(w, b.moe, rows, ids);
+                    decode_own(w, b.moe, rows, ids, prequant);
                     if (overlap) finish();
                 }
                 std::swap(stream_, side_);
