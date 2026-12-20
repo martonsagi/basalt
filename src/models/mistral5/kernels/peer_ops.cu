@@ -62,31 +62,35 @@ __global__ void split_expert_ids_kernel(const int32_t* __restrict__ ids, const u
     ids_peer[i] = p ? id : -1;
 }
 
-template <typename OutT>
+template <typename OutT, bool Full>
 __global__ void __launch_bounds__(kThreads) latent_partial_sum_kernel(const float* __restrict__ e,
                                                                       const int32_t* __restrict__ ids,
                                                                       const float* __restrict__ w, int k, int width,
                                                                       OutT* __restrict__ partial) {
+    constexpr int K = Full ? 10 : kMaxSlots;
+    if constexpr (Full) k = 10, width = 3 * kThreads;
+    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
     const int r = blockIdx.x;
     OutT* o = partial + (size_t) r * width;
-    float wj[kMaxSlots];
-    bool active[kMaxSlots];
+    float wj[K];
+    bool active[K];
 #pragma unroll
-    for (int j = 0; j < kMaxSlots; ++j) {
-        const bool ok = j < k && ids[(size_t) r * k + j] >= 0;
+    for (int j = 0; j < K; ++j) {
+        const bool ok = (Full || j < k) && ids[(size_t) r * k + j] >= 0;
         active[j] = ok;
         wj[j] = ok ? w[(size_t) r * k + j] : 0.f;
     }
-    for (int i = threadIdx.x; i < width; i += kThreads) {
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
         float v = 0.f;
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j)
+        for (int j = 0; j < K; ++j)
             if (active[j]) v += wj[j] * e[((size_t) r * k + j) * width + i];
         store_partial(o, i, v);
     }
 }
 
-template <typename PartT>
+template <typename PartT, bool Full>
 __global__ void __launch_bounds__(kThreads) latent_combine_add_kernel(const float* __restrict__ e,
                                                                       const int32_t* __restrict__ ids_local,
                                                                       const float* __restrict__ w,
@@ -94,28 +98,37 @@ __global__ void __launch_bounds__(kThreads) latent_combine_add_kernel(const floa
                                                                       const float* __restrict__ norm, float eps,
                                                                       float* __restrict__ out) {
     bk::pdl_wait();
+    constexpr int K = Full ? 10 : kMaxSlots;
+    if constexpr (Full) k = 10, width = 3 * kThreads;
+    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
+    float saved[3];
     const int r = blockIdx.x;
     float* o = out + (size_t) r * width;
     const PartT* p = partial + (size_t) r * width;
-    float wj[kMaxSlots];
-    bool active[kMaxSlots];
+    float wj[K];
+    bool active[K];
 #pragma unroll
-    for (int j = 0; j < kMaxSlots; ++j) {
-        const bool ok = j < k && ids_local[(size_t) r * k + j] >= 0;
+    for (int j = 0; j < K; ++j) {
+        const bool ok = (Full || j < k) && ids_local[(size_t) r * k + j] >= 0;
         active[j] = ok;
         wj[j] = ok ? w[(size_t) r * k + j] : 0.f;
     }
     float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
         float v = load_partial(p, i);
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j)
+        for (int j = 0; j < K; ++j)
             if (active[j]) v += wj[j] * e[((size_t) r * k + j) * width + i];
-        o[i] = v;
+        if constexpr (Full) saved[c] = v;
+        else o[i] = v;
         ss += v * v;
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
+    }
 }
 
 }  // namespace
@@ -132,8 +145,12 @@ void latent_partial_sum(const float* e, const int32_t* ids, const float* w, int 
                         void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_partial_sum: more than 16 slots a row");
-    latent_partial_sum_kernel<float><<<dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(
-        e, ids, w, k, width, partial);
+    if (k == 10 && width == 3 * kThreads)
+        latent_partial_sum_kernel<float, true><<<dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(
+            e, ids, w, k, width, partial);
+    else
+        latent_partial_sum_kernel<float, false><<<dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(
+            e, ids, w, k, width, partial);
     check("latent_partial_sum");
 }
 
@@ -141,8 +158,12 @@ void latent_partial_sum_bf16(const float* e, const int32_t* ids, const float* w,
                              uint16_t* partial, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_partial_sum_bf16: more than 16 slots a row");
-    latent_partial_sum_kernel<uint16_t><<<dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(
-        e, ids, w, k, width, partial);
+    if (k == 10 && width == 3 * kThreads)
+        latent_partial_sum_kernel<uint16_t, true><<<dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(
+            e, ids, w, k, width, partial);
+    else
+        latent_partial_sum_kernel<uint16_t, false><<<dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream>>>(
+            e, ids, w, k, width, partial);
     check("latent_partial_sum_bf16");
 }
 
@@ -150,8 +171,12 @@ void latent_combine_add(const float* e, const int32_t* ids_local, const float* w
                         int width, const float* norm, float eps, float* out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine_add: more than 16 slots a row");
-    bk::launch_pdl(latent_combine_add_kernel<float>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, ids_local,
-        w, partial, k, width, norm, eps, out);
+    if (k == 10 && width == 3 * kThreads)
+        bk::launch_pdl(latent_combine_add_kernel<float, true>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, ids_local,
+            w, partial, k, width, norm, eps, out);
+    else
+        bk::launch_pdl(latent_combine_add_kernel<float, false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, ids_local,
+            w, partial, k, width, norm, eps, out);
     check("latent_combine_add");
 }
 
@@ -159,8 +184,12 @@ void latent_combine_add_bf16(const float* e, const int32_t* ids_local, const flo
                              int rows, int k, int width, const float* norm, float eps, float* out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine_add_bf16: more than 16 slots a row");
-    bk::launch_pdl(latent_combine_add_kernel<uint16_t>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e,
-        ids_local, w, partial, k, width, norm, eps, out);
+    if (k == 10 && width == 3 * kThreads)
+        bk::launch_pdl(latent_combine_add_kernel<uint16_t, true>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e,
+            ids_local, w, partial, k, width, norm, eps, out);
+    else
+        bk::launch_pdl(latent_combine_add_kernel<uint16_t, false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e,
+            ids_local, w, partial, k, width, norm, eps, out);
     check("latent_combine_add_bf16");
 }
 
