@@ -104,7 +104,6 @@ uint64_t PeerPrompt::peer_bytes(int rows, int sub_rows) const {
     const int64_t R = rows, SR = sub_rows, P = SR * g.n_used, LT = g.n_latent;
     uint64_t sum = 2ull * g.n_moe * g.n_expert * sizeof(void*);
     sum += mx::act_bytes(R, LT);
-    if (R > SR) sum += mx::act_bytes(SR, LT);
     sum += 2ull * R * g.n_used * sizeof(int32_t);
     sum += bk::moe_sort_scratch((int) P, g.n_expert) + 2ull * (g.n_expert + 1) * 4 + 3ull * P * 4;
     sum += mx::act_bytes(P, g.n_ff_exp);
@@ -230,7 +229,6 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
         c.up_ptrs = (const unsigned long long*) a((size_t) NL * NE * sizeof(void*));
         c.dn_ptrs = (const unsigned long long*) a((size_t) NL * NE * sizeof(void*));
         c.xq_lat = a(mx::act_bytes(rows, LT));
-        if (rows > sr) c.xq_slice = a(mx::act_bytes(sr, LT));
         c.ids = (int32_t*) a((size_t) rows * k * sizeof(int32_t));
         c.rw = (float*) a((size_t) rows * k * sizeof(float));
         c.eb.sort_scr = a(bk::moe_sort_scratch((int) P, NE));
@@ -358,17 +356,11 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
     int sb = 0;
     for (int r0 = 0; r0 < rows; r0 += c.sub_rows, ++sb) {
         const int n = std::min(c.sub_rows, rows - r0);
-        const void* xq_in = c.xq_lat;
-        if (n < rows) {
-            const uint8_t* src_base = (const uint8_t*) c.xq_lat;
-            uint8_t* dst_base = (uint8_t*) c.xq_slice;
-            cudaMemcpyAsync(dst_base, src_base + (size_t) r0 * LT, (size_t) n * LT, cudaMemcpyDeviceToDevice, c.st);
-            cudaMemcpyAsync(dst_base + (size_t) n * LT, src_base + (size_t) rows * LT + (size_t) r0 * sc_stride,
-                            (size_t) n * sc_stride, cudaMemcpyDeviceToDevice, c.st);
-            xq_in = c.xq_slice;
-        }
+        const uint8_t* src_base = (const uint8_t*) c.xq_lat;
+        const void* xq_in = src_base + (size_t) r0 * LT;
+        const void* xq_sc = src_base + (size_t) rows * LT + (size_t) r0 * sc_stride;
         expert_products(g, c.eb, c.up_ptrs + (size_t) l * NE, c.dn_ptrs + (size_t) l * NE, xq_in, n,
-                        c.ids + (size_t) r0 * k, n, (int64_t) n * k, c.ex_rows, c.st);
+                        c.ids + (size_t) r0 * k, n, (int64_t) n * k, c.ex_rows, c.st, xq_sc);
         if (bf16_out_) {
             latent_partial_sum_bf16(c.ex_rows, c.ids + (size_t) r0 * k, c.rw + (size_t) r0 * k, n, k, LT,
                                     (uint16_t*) c.partial + (size_t) r0 * LT, c.st);

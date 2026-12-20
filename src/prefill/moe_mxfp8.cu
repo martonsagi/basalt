@@ -737,7 +737,7 @@ void run(const Product& p, void* stream) {
     a.stride = p.stride;
     a.w_off = p.w_off;
     a.a_codes = static_cast<const uint8_t*>(p.act);
-    a.a_scales = a.a_codes + scale_off(p.act_rows, p.w_cols);
+    a.a_scales = p.act_scales ? static_cast<const uint8_t*>(p.act_scales) : a.a_codes + scale_off(p.act_rows, p.w_cols);
     a.bounds = p.bounds;
     a.blk_off = p.blk_off;
     a.ids = p.ids;
