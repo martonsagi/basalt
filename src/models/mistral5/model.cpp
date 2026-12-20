@@ -40,6 +40,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+// The positions of the first conversation whose cells the start keeps free beside the expert tier. The rest of a long
+// context's cells map as the conversation grows, out of the tier's slots when the card is short (Session::ensure).
+constexpr int64_t kFirstPositions = 65536;
 // The tier's admission and eviction policy (core::ExpertTierSpec), the set the other expert-cache models run.
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
@@ -69,6 +72,13 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     z.pool = z.cells + (uint64_t) z.slots * slot_bytes(g, mtp);
     z.need = z.cells + core::policy::slot_state_room(slot_bytes(g, mtp), z.slots, frozen) + batch_bytes(g, z.batch_rows, context) + kModuleRoom;
+    // the start refuses a context the card could not hold with the whole tier given up (`need`), but the tier is sized
+    // beside the first positions' cells alone when it can lend copies: a short conversation keeps the slots the rest of
+    // the cells would have held. Fixed homes cannot lend their slots, and a frozen tier cannot shrink either.
+    const uint64_t first_cells =
+        cell_bytes(g, kv, mtp) * (uint64_t) std::min<int64_t>(context, kFirstPositions) + (uint64_t) z.slots * (4ull << 20);
+    const uint64_t tier_need = core::policy::need_with_lazy_cells(z.need, z.cells, first_cells);
+    z.copy_need = frozen ? z.need : tier_need;
     return z;
 }
 
@@ -80,7 +90,8 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
 
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
     core::ExpertTier::Reserve res;
-    res.copies = sizing.need;
+    // Fixed homes cannot lend their slots as the context grows. A frozen tier cannot shrink either.
+    res.copies = sizing.copy_need;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
     res.per_off = 2 * slot;
@@ -548,6 +559,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
+}
+
+uint64_t Mistral5Model::caches_held() const {
+    const std::lock_guard<std::mutex> lk(kv_pool_.mu);
+    return kv_pool_.pool.budget() - kv_pool_.pool.free();
 }
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {

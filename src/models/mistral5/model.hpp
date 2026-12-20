@@ -145,6 +145,9 @@ public:
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    /// The bytes the sessions' caches hold from the pool (cells and slot state): what a take-back that falls short may be
+    /// short by (ExpertTier::reclaim).
+    uint64_t caches_held() const;
     int reserve_mib() const { return reserve_mib_; }
     /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
     /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
@@ -216,11 +219,12 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
 uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
 
 /// What the start sizes beside the experts' tier for a context: the slots, the rows of a batch window, the KV pool's cells
-/// and budget, and `need`, the bytes the tier keeps free beside its copies (cells, the slots' state room, the shared scratch
-/// and the kernel modules' room). One function sizes the start and its dry run.
+/// and budget, `need` (the full context bytes the tier keeps free beside fixed homes and for the refusal check), and
+/// `copy_need` (the bytes kept free beside lendable copies, or `need` when the tier is frozen). One function sizes the start
+/// and its dry run.
 struct Sizing {
     int slots = 1, batch_rows = 0;
-    uint64_t cells = 0, pool = 0, need = 0;
+    uint64_t cells = 0, pool = 0, need = 0, copy_need = 0;
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
