@@ -384,11 +384,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
-        free_b += tier->lent_bytes();
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
+        // Account for buffer sharing savings() and guard against double-counting a protected loan (loan <= save).
+        const uint64_t loan = tier->lent_bytes();
+        const uint64_t save = savings();
+        const uint64_t actual_own = own > save ? own - save : 0;
+        const uint64_t usable_free = free_b + (loan > save ? loan : 0);
+        const uint64_t need = tier->free_floor() + actual_own + 2 * (uint64_t) most * slot;
+        const uint64_t spare = usable_free > need ? usable_free - need : 0;
+        const uint64_t chunk_extra = rows_ * pass_row_bytes(g);
+        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / chunk_extra,
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
+        basalt::log::info("basalt mistral5",
+                          "prompt pass sizing: rows=%d chunk=%d free=%lluMiB loan=%lluMiB save=%lluMiB need=%lluMiB "
+                          "spare=%lluMiB per_extra=%lluMiB -> pass=%d",
+                          rows, rows_, (unsigned long long) (free_b >> 20), (unsigned long long) (loan >> 20),
+                          (unsigned long long) (save >> 20), (unsigned long long) (need >> 20),
+                          (unsigned long long) (spare >> 20), (unsigned long long) (chunk_extra >> 20), pass);
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
