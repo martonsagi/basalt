@@ -274,11 +274,25 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // R::kFrag: raw row r's (keys, then values) codes at byte d and d + 1 as two fp16 values, as convert makes them; a
     // value row pair (r, r + 1) at byte d likewise
     const auto conv2 = [&](const uint8_t* raw, int r0, int d0, int r1, int d1) -> unsigned {
-        if constexpr (KF == (int) KvType::N4) {   // the codes' nibbles times their groups' scales, as kv4_decode8 makes them
+        if constexpr (KF == (int) KvType::N4) {   // hardware E2M1 -> FP16 exact decode matching kv4_decode8
             const uint8_t *a0 = raw + r0 * R::kRow, *a1 = raw + r1 * R::kRow;
-            const __half2 v = __floats2half2_rn(kv4_value((a0[d0 / 2] >> (4 * (d0 & 1))) & 15u) * kv4_scale_value(a0[HD / 2 + d0 / 16]),
-                                                kv4_value((a1[d1 / 2] >> (4 * (d1 & 1))) & 15u) * kv4_scale_value(a1[HD / 2 + d1 / 16]));
-            return *reinterpret_cast<const unsigned*>(&v);
+            const unsigned n0 = (unsigned) ((a0[d0 / 2] >> (4 * (d0 & 1))) & 15u);
+            const unsigned n1 = (unsigned) ((a1[d1 / 2] >> (4 * (d1 & 1))) & 15u);
+            const unsigned short s0 = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) a0[HD / 2 + d0 / 16], __NV_E4M3).x;
+            const unsigned short s1 = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) a1[HD / 2 + d1 / 16], __NV_E4M3).x;
+            const unsigned sc2 = (unsigned) s0 | ((unsigned) s1 << 16);
+            const unsigned b = n0 | (n1 << 4);
+            unsigned out;
+            asm("{\n"
+                ".reg .b8 bp;\n"
+                ".reg .b32 t;\n"
+                "cvt.u8.u32 bp, %1;\n"
+                "cvt.rn.f16x2.e2m1x2 t, bp;\n"
+                "mul.rn.f16x2 %0, t, %2;\n"
+                "}\n"
+                : "=r"(out)
+                : "r"(b), "r"(sc2));
+            return out;
         }
         const unsigned u0 = raw[r0 * R::kRow + d0], u1 = raw[r1 * R::kRow + d1];
         if constexpr (KF == (int) KvType::F8) {
