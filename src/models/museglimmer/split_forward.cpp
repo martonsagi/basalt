@@ -67,13 +67,13 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         }
     }
     // Flags stay in mapped host memory so the CPU resets them to 0 between windows.
-    // When P2P is verified for every link (and not disabled via BASALT_GLIMMER_P2P_DECODE=0), payloads go
-    // directly into receiver device VRAM in one hop, skipping host RAM and all receiver-side copy kernels.
+    // Direct P2P device hand-off is opt-in (BASALT_GLIMMER_P2P_DECODE=1): on PCIe 3.0 x8 dual 5060 Ti,
+    // SM-driven peer writes measured +0.04 to +1.17 ms/round slower than mapped host RAM.
     const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2, flags = 256;
     int taps = 0;
     for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
     const char* p2p_env = std::getenv("BASALT_GLIMMER_P2P_DECODE");
-    bool direct = !(p2p_env && p2p_env[0] == '0' && p2p_env[1] == '\0') && n > 1;
+    bool direct = (p2p_env && p2p_env[0] == '1' && p2p_env[1] == '\0') && n > 1;
     auto can_reach = [](int from, int to) {
         if (from == to) return true;
         int can = 0;
