@@ -394,6 +394,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
+        bool prompt_overlap = false;
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {   // the card's own experts beside the mixer
@@ -413,6 +414,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
+            } else if (prompt_->peer_overlap() && prompt_->peer_has_layer(b.moe.layer)) {
+                moe_start(w, b.moe, w.xr, rows, true);
+                prompt_->experts_sum_local(b.moe.layer, w.ex_rows, w.rw, rows, stream_);
+                prompt_overlap = true;
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
@@ -428,6 +433,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
+        } else if (prompt_overlap) {
+            prompt_->combine_deferred(b.moe.layer, rows, b.moe.lat_norm, g_.rms_eps, w.latn, stream_);
+            prompt_->bf16_with_buf(b.moe.lat_up.w, E, g_.n_latent, w.latn, rows, w.routed, E,
+                                   reinterpret_cast<uint16_t*>(w.xa), stream_);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }

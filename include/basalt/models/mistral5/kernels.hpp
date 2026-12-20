@@ -73,6 +73,12 @@ void latent_combine_add(const float* e, const int32_t* ids_local, const float* w
 /// out[r] = rms(sum_{j: ids_local[r*k+j] >= 0} w[r][j] * e[r * k + j] + float(partial[r])) * norm.
 void latent_combine_add_bf16(const float* e, const int32_t* ids_local, const float* w, const uint16_t* partial,
                              int rows, int k, int width, const float* norm, float eps, float* out, void* stream);
+/// out[r] = rms(local[r] + peer[r]) * norm (used by deferred peer-prompt overlap after mixer/ffn).
+void latent_add_norm(const float* local, const float* peer, int rows, int width, const float* norm, float eps, float* out,
+                     void* stream);
+/// out[r] = rms(local[r] + float(peer[r])) * norm (BF16 peer partial).
+void latent_add_norm_bf16(const float* local, const uint16_t* peer, int rows, int width, const float* norm, float eps,
+                          float* out, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

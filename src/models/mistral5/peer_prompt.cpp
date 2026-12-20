@@ -95,6 +95,8 @@ bool PeerPrompt::init(std::string& err) {
         pipe_out_ = false;
     if (const char* env = std::getenv("BASALT_MISTRAL5_PEER_P2P_IN"); env && env[0] == '0' && env[1] == '\0')
         p2p_in_ = false;
+    if (const char* env = std::getenv("BASALT_MISTRAL5_PEER_OVERLAP"); env && env[0] == '0' && env[1] == '\0')
+        overlap_ = false;
     eligible_ = any_supported;
     return true;
 }
@@ -139,6 +141,7 @@ void PeerPrompt::free_read_bufs() {
     ids_local_ = nullptr;
     ids_peer_ = nullptr;
     partial_main_ = nullptr;
+    local_partial_main_ = nullptr;
     if (host_bounce_) {
         cudaFreeHost(host_bounce_);
         host_bounce_ = nullptr;
@@ -268,6 +271,16 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
     ids_local_ = (int32_t*) am((size_t) rows * k * sizeof(int32_t));
     ids_peer_ = (int32_t*) am((size_t) rows * k * sizeof(int32_t));
     partial_main_ = am((size_t) rows * LT * partial_elem_bytes());
+    if (overlap_) {
+        void* lp = nullptr;
+        if (cudaMalloc(&lp, (size_t) rows * LT * sizeof(float)) == cudaSuccess) {
+            main_bufs_.push_back(lp);
+            local_partial_main_ = static_cast<float*>(lp);
+        } else {
+            cudaGetLastError();
+            local_partial_main_ = nullptr;
+        }
+    }
     if (!ok || cudaMemcpyAsync(is_peer_dev_, is_peer_host_.data(), is_peer_host_.size(), cudaMemcpyHostToDevice, main_st) !=
                    cudaSuccess) {
         cudaGetLastError();
@@ -289,11 +302,12 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
     rows_ = rows;
     active_ = true;
     basalt::log::info("basalt mistral5",
-                      "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_in=%s, p2p_out=%s, pipe=%s, partial=%s)",
+                      "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_in=%s, p2p_out=%s, pipe=%s, overlap=%s, partial=%s)",
                       active_cards, cards_.size(), total_peer_experts, min_sub,
                       cards_.empty() ? "no" : (cards_[0].peer_in ? "yes" : "no"),
                       cards_.empty() ? "no" : (cards_[0].peer_out ? "yes" : "no"),
                       pipe_out_ ? "yes" : "no",
+                      overlap_active() ? "yes" : "no",
                       bf16_out_ ? "bf16" : "fp32");
     return true;
 }
@@ -423,6 +437,31 @@ void PeerPrompt::combine(int l, const float* ex_rows, const float* rw, int rows,
     } else {
         latent_combine(ex_rows, rw, rows, g.n_used, g.n_latent, norm, eps, latn, main_st);
     }
+}
+
+void PeerPrompt::sum_local(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t main_st) {
+    const Geometry& g = m_.geo();
+    if (!overlap_active() || last_layer_ != l) return;
+    latent_partial_sum(ex_rows, ids_local_, rw, rows, g.n_used, g.n_latent, local_partial_main_, main_st);
+}
+
+void PeerPrompt::combine_deferred(int l, int rows, const float* norm, float eps, float* latn, cudaStream_t main_st) {
+    const Geometry& g = m_.geo();
+    if (!overlap_active() || last_layer_ != l) return;
+    const int LT = g.n_latent, k = g.n_used;
+    const size_t out_off = mx::act_bytes(rows_, LT) + 2 * (size_t) rows_ * k * sizeof(int32_t) + 64;
+    const size_t out_b = (size_t) rows * LT * partial_elem_bytes();
+    cudaStreamWaitEvent(main_st, cards_[(size_t) last_card_].done, 0);
+    if (!cards_[(size_t) last_card_].peer_out) {
+        cudaMemcpyAsync(partial_main_, host_bounce_ + out_off, out_b, cudaMemcpyHostToDevice, main_st);
+    }
+    if (bf16_out_) {
+        latent_add_norm_bf16(local_partial_main_, (const uint16_t*) partial_main_, rows, LT, norm, eps, latn, main_st);
+    } else {
+        latent_add_norm(local_partial_main_, (const float*) partial_main_, rows, LT, norm, eps, latn, main_st);
+    }
+    last_layer_ = -1;
+    last_card_ = -1;
 }
 
 }  // namespace basalt::models::mistral5

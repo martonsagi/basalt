@@ -24,6 +24,10 @@ public:
     bool eligible() const { return eligible_; }
     /// True after begin() succeeded for the current prompt read.
     bool active() const { return active_; }
+    /// True when deferred peer-prompt overlap (local sum before mixer/ffn, wait+add after ffn) is enabled and allocated.
+    bool overlap_active() const { return active_ && overlap_ && local_partial_main_ != nullptr; }
+    /// True when layer `l` has peer-owned experts dispatched during prompt prefill.
+    bool has_layer(int l) const { return l >= 0 && (size_t) l < layer_has_peer_.size() && layer_has_peer_[(size_t) l] != 0; }
     /// True when expert (l, e) is executed on a peer card instead of staged on the main card.
     bool owns(int l, int e) const;
 
@@ -41,6 +45,13 @@ public:
     /// Waits for layer `l` peer partial (if launched) and runs latent_combine(_add).
     void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
                  cudaStream_t main_st);
+
+    /// Sums local experts (ids_local_) into local_partial_main_ (FP32) immediately after local expert_products,
+    /// freeing w.ex_rows (scratch) so the mixer and shared MLP can run concurrently with GPU 1.
+    void sum_local(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t main_st);
+
+    /// Waits for layer `l` peer partial after mixer/ffn and runs fused latent_add_norm(_bf16) into latn.
+    void combine_deferred(int l, int rows, const float* norm, float eps, float* latn, cudaStream_t main_st);
 
 private:
     static constexpr int kMaxSubRows = 4096;
@@ -79,6 +90,7 @@ private:
     bool bf16_out_ = false;
     bool pipe_out_ = true;
     bool p2p_in_ = true;
+    bool overlap_ = true;
     bool active_ = false;
     int rows_ = 0;
     int last_layer_ = -1;
@@ -91,6 +103,7 @@ private:
     int32_t* ids_local_ = nullptr;
     int32_t* ids_peer_ = nullptr;
     void* partial_main_ = nullptr;
+    float* local_partial_main_ = nullptr;
     uint8_t* host_bounce_ = nullptr;
 
     std::vector<uint8_t> is_peer_host_;

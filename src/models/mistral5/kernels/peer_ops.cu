@@ -131,6 +131,34 @@ __global__ void __launch_bounds__(kThreads) latent_combine_add_kernel(const floa
     }
 }
 
+template <typename PartT, bool Full>
+__global__ void __launch_bounds__(kThreads) latent_add_norm_kernel(const float* __restrict__ local,
+                                                                   const PartT* __restrict__ peer, int width,
+                                                                   const float* __restrict__ norm, float eps,
+                                                                   float* __restrict__ out) {
+    bk::pdl_wait();
+    if constexpr (Full) width = 3 * kThreads;
+    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
+    float saved[3];
+    const int r = blockIdx.x;
+    const float* l = local + (size_t) r * width;
+    const PartT* p = peer + (size_t) r * width;
+    float* o = out + (size_t) r * width;
+    float ss = 0.f;
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        const float v = l[i] + load_partial(p, i);
+        if constexpr (Full) saved[c] = v;
+        else o[i] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
+    }
+}
+
 }  // namespace
 
 void split_expert_ids(const int32_t* ids, const uint8_t* is_peer, int n_pairs, int32_t* ids_local, int32_t* ids_peer,
@@ -191,6 +219,30 @@ void latent_combine_add_bf16(const float* e, const int32_t* ids_local, const flo
         bk::launch_pdl(latent_combine_add_kernel<uint16_t, false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e,
             ids_local, w, partial, k, width, norm, eps, out);
     check("latent_combine_add_bf16");
+}
+
+void latent_add_norm(const float* local, const float* peer, int rows, int width, const float* norm, float eps, float* out,
+                     void* stream) {
+    if (rows <= 0) return;
+    if (width == 3 * kThreads)
+        bk::launch_pdl(latent_add_norm_kernel<float, true>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, local,
+                       peer, width, norm, eps, out);
+    else
+        bk::launch_pdl(latent_add_norm_kernel<float, false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, local,
+                       peer, width, norm, eps, out);
+    check("latent_add_norm");
+}
+
+void latent_add_norm_bf16(const float* local, const uint16_t* peer, int rows, int width, const float* norm, float eps,
+                          float* out, void* stream) {
+    if (rows <= 0) return;
+    if (width == 3 * kThreads)
+        bk::launch_pdl(latent_add_norm_kernel<uint16_t, true>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                       local, peer, width, norm, eps, out);
+    else
+        bk::launch_pdl(latent_add_norm_kernel<uint16_t, false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                       local, peer, width, norm, eps, out);
+    check("latent_add_norm_bf16");
 }
 
 }  // namespace basalt::models::mistral5

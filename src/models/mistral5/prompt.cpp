@@ -812,9 +812,14 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
                       cudaStream_t st) {
+    bf16_with_buf(w, n_out, K, x, rows, y, ld_y, act_, st);
+}
+
+void PromptPath::bf16_with_buf(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y,
+                               int64_t ld_y, uint16_t* tmp_act, cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
-    bk::f32_to_bf16_bulk(x, act_, (int64_t) rows * K, st);
-    gemm_xb(w, n_out, K, act_, rows, y, ld_y, false, st);
+    bk::f32_to_bf16_bulk(x, tmp_act, (int64_t) rows * K, st);
+    gemm_xb(w, n_out, K, tmp_act, rows, y, ld_y, false, st);
 }
 
 // y [rows][ld_y] (+)= x [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
@@ -910,6 +915,22 @@ void PromptPath::combine(int l, const float* ex_rows, const float* rw, int rows,
                          float* latn, cudaStream_t st) {
     if (peer_) peer_->combine(l, ex_rows, rw, rows, norm, eps, latn, st);
     else latent_combine(ex_rows, rw, rows, m_.geo().n_used, m_.geo().n_latent, norm, eps, latn, st);
+}
+
+bool PromptPath::peer_overlap() const {
+    return peer_ && peer_->overlap_active() && w_ && w_->latn != w_->upd;
+}
+
+bool PromptPath::peer_has_layer(int l) const {
+    return peer_ && peer_->has_layer(l);
+}
+
+void PromptPath::experts_sum_local(int l, const float* ex_rows, const float* rw, int rows, cudaStream_t st) {
+    if (peer_) peer_->sum_local(l, ex_rows, rw, rows, st);
+}
+
+void PromptPath::combine_deferred(int l, int rows, const float* norm, float eps, float* latn, cudaStream_t st) {
+    if (peer_) peer_->combine_deferred(l, rows, norm, eps, latn, st);
 }
 
 }  // namespace basalt::models::mistral5
