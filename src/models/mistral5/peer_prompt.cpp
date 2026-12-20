@@ -4,6 +4,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -198,6 +199,10 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
             return false;
         }
         c.sub_rows = sr;
+        int can_peer = 0;
+        c.peer_out = (cudaDeviceCanAccessPeer(&can_peer, c.device, main_dev) == cudaSuccess && can_peer != 0 &&
+                      core::peer_copy_verified(main_dev, c.st));
+        cudaGetLastError();
         min_sub = std::min(min_sub, sr);
 
         bool ok = true;
@@ -255,8 +260,9 @@ bool PeerPrompt::begin(int rows, cudaStream_t main_st) {
 
     rows_ = rows;
     active_ = true;
-    basalt::log::info("basalt mistral5", "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d)",
-                      active_cards, cards_.size(), total_peer_experts, min_sub);
+    basalt::log::info("basalt mistral5", "peer prompt offload active (%d/%zu peer cards, %d experts, sub_rows=%d, p2p_out=%s)",
+                      active_cards, cards_.size(), total_peer_experts, min_sub,
+                      cards_.empty() ? "no" : (cards_[0].peer_out ? "yes" : "no"));
     return true;
 }
 
@@ -322,7 +328,11 @@ const int32_t* PeerPrompt::launch(int l, const void* xq_lat, const int32_t* ids,
                            c.partial + (size_t) r0 * LT, c.st);
     }
 
-    cudaMemcpyAsync(h_out, c.partial, out_b, cudaMemcpyDeviceToHost, c.st);
+    if (c.peer_out) {
+        cudaMemcpyPeerAsync(partial_main_, main_dev, c.partial, c.device, out_b, c.st);
+    } else {
+        cudaMemcpyAsync(h_out, c.partial, out_b, cudaMemcpyDeviceToHost, c.st);
+    }
     cudaEventRecord(c.done, c.st);
     cudaSetDevice(main_dev);
 
@@ -339,7 +349,9 @@ void PeerPrompt::combine(int l, const float* ex_rows, const float* rw, int rows,
         const size_t out_off = mx::act_bytes(rows_, LT) + 2 * (size_t) rows_ * k * sizeof(int32_t) + 64;
         const size_t out_b = (size_t) rows * LT * sizeof(float);
         cudaStreamWaitEvent(main_st, cards_[(size_t) last_card_].done, 0);
-        cudaMemcpyAsync(partial_main_, host_bounce_ + out_off, out_b, cudaMemcpyHostToDevice, main_st);
+        if (!cards_[(size_t) last_card_].peer_out) {
+            cudaMemcpyAsync(partial_main_, host_bounce_ + out_off, out_b, cudaMemcpyHostToDevice, main_st);
+        }
         latent_combine_add(ex_rows, ids_local_, rw, partial_main_, rows, k, LT, norm, eps, latn, main_st);
         last_layer_ = -1;
         last_card_ = -1;
