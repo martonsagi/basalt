@@ -2,10 +2,14 @@
 // hand-off, a window's graphs (one a card), a prompt chunk's or a picture's rows card by card.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/device_take.hpp"
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -13,6 +17,11 @@ namespace basalt::models::museglimmer {
 SplitShared::~SplitShared() {
     sync();
     batch.clear();
+    if (!dev_bufs.empty() && !cards.empty()) {
+        const core::OnDevice on(cards[0].dev);
+        for (void* p : dev_bufs) cudaFree(p);
+        dev_bufs.clear();
+    }
     for (Card& c : cards) {
         const core::OnDevice on(c.dev);
         c.sh.reset();
@@ -57,11 +66,35 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
     }
-    // the hand-off: the flags, then each later card's input (x fp32, act bf16), then the rows back
+    // Flags stay in mapped host memory so the CPU resets them to 0 between windows.
+    // When P2P is verified for every link (and not disabled via BASALT_GLIMMER_P2P_DECODE=0), payloads go
+    // directly into receiver device VRAM in one hop, skipping host RAM and all receiver-side copy kernels.
     const size_t x = (size_t) rows * E * 4, act = (size_t) rows * E * 2, flags = 256;
     int taps = 0;
     for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
-    const size_t bytes = flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
+    const char* p2p_env = std::getenv("BASALT_GLIMMER_P2P_DECODE");
+    bool direct = !(p2p_env && p2p_env[0] == '0' && p2p_env[1] == '\0') && n > 1;
+    auto can_reach = [](int from, int to, cudaStream_t st) {
+        if (from == to) return true;
+        int can = 0;
+        const core::OnDevice on(from);
+        const bool ok = cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can != 0 &&
+                        core::peer_copy_verified(to, st);
+        cudaGetLastError();
+        return ok;
+    };
+    for (int c = 1; direct && c < n; ++c) {
+        direct = can_reach(cards[(size_t) c - 1].dev, cards[(size_t) c].dev,
+                           c == 1 ? nullptr : cards[(size_t) c - 1].stream);
+    }
+    if (direct) direct = can_reach(cards[(size_t) n - 1].dev, cards[0].dev, cards[(size_t) n - 1].stream);
+    for (int j = 0; direct && j < kTaps; ++j) {
+        if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+            const int c = m.card_of(kTapLayers[j]);
+            direct = can_reach(cards[(size_t) c].dev, cards[0].dev, cards[(size_t) c].stream);
+        }
+    }
+    const size_t bytes = direct ? flags : flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -80,22 +113,45 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     uint32_t* flag = reinterpret_cast<uint32_t*>(at);
     at += flags;
     into.assign((size_t) n, Hand{});
-    for (int c = 1; c < n; ++c) {
-        Hand& h = into[(size_t) c];
-        h.flag = flag + 16 * c;   // each flag on its own 64 bytes
-        h.x = reinterpret_cast<float*>(at);
-        h.act = reinterpret_cast<float*>(at + x);
-        at += x + act;
-    }
     ret_flag = flag;
-    ret = reinterpret_cast<float*>(at);
-    at += x;
     tap.assign(kTaps, nullptr);
-    for (int j = 0; j < kTaps; ++j)
-        if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
-            tap[(size_t) j] = reinterpret_cast<float*>(at);
-            at += x;
+    p2p_decode = direct;
+    if (direct) {
+        for (int c = 1; c < n; ++c) {
+            Hand& h = into[(size_t) c];
+            h.flag = flag + 16 * c;
+            h.x = cards[(size_t) c].sh->x;
+            h.act = static_cast<float*>(cards[(size_t) c].sh->act);
         }
+        const core::OnDevice on(cards[0].dev);
+        bool ok = true;
+        ret = static_cast<float*>(core::device_take(dev_bufs, x, ok));
+        for (int j = 0; j < kTaps; ++j)
+            if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0)
+                tap[(size_t) j] = static_cast<float*>(core::device_take(dev_bufs, x, ok));
+        if (!ok) {
+            cudaGetLastError();
+            err = "out of device memory for P2P split decode hand-off";
+            return false;
+        }
+    } else {
+        for (int c = 1; c < n; ++c) {
+            Hand& h = into[(size_t) c];
+            h.flag = flag + 16 * c;   // each flag on its own 64 bytes
+            h.x = reinterpret_cast<float*>(at);
+            h.act = reinterpret_cast<float*>(at + x);
+            at += x + act;
+        }
+        ret = reinterpret_cast<float*>(at);
+        at += x;
+        for (int j = 0; j < kTaps; ++j)
+            if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
+                tap[(size_t) j] = reinterpret_cast<float*>(at);
+                at += x;
+            }
+    }
+    basalt::log::info("basalt museglimmer", "split decode hand-off: p2p_decode=%s (%d cards, %d remote taps)",
+                      p2p_decode ? "yes" : "no", n, taps);
     return true;
 }
 
@@ -134,13 +190,21 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
     bk::wait_flag_ge(sp.ret_flag, 1, stream_);
     for (int j = 0; j < kTaps; ++j)   // the later cards' taps, in j order after the main card's
         if (sp.tap[(size_t) j]) {
-            bk::copy_from_mapped(x.mlp, sp.tap[(size_t) j], n, stream_);
-            drafter_tap(j, x.mlp, rows);
+            if (sp.p2p_decode) {
+                drafter_tap(j, sp.tap[(size_t) j], rows);
+            } else {
+                bk::copy_from_mapped(x.mlp, sp.tap[(size_t) j], n, stream_);
+                drafter_tap(j, x.mlp, rows);
+            }
         }
     if (head <= 0) return;
-    bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, sp.ret + (size_t) (rows - head) * E, (int64_t) head * E, stream_);
+    const float* ret_in = sp.ret + (size_t) (rows - head) * E;
+    if (!sp.p2p_decode) {
+        bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, ret_in, (int64_t) head * E, stream_);
+        ret_in = x.xn + (size_t) (rows - head) * E;
+    }
     bk::PdlScope pdl(true, true);
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    wg::pack(ret_in, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
@@ -156,8 +220,10 @@ void Session::split_card_body(int card, int rows, int64_t full_keys, bool tree) 
     const int64_t n = (int64_t) rows * E;
     const SplitShared::Hand& in = sp.into[(size_t) card];
     bk::wait_flag_ge(in.flag, 1, st);
-    bk::copy_from_mapped(x.x, in.x, n, st);
-    bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
+    if (!sp.p2p_decode) {
+        bk::copy_from_mapped(x.x, in.x, n, st);
+        bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
+    }
     {
         bk::PdlScope pdl(true, true);
         layers(x, m_.cut().begin(card), m_.cut().end(card), rows, full_keys, st, tree);   // (the card's own key tables)
