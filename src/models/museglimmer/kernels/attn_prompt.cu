@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -662,7 +663,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     } else if (p.kv_type == KvType::I8) {
         if (!use_stage || !try_launch_staged<I8, 32, 5>(a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {
-        if (!use_stage || !try_launch_staged<N4, 32, 5>(a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        static const bool stage48 = [] {
+            const char* e = std::getenv("BASALT_GLIMMER_STAGE48");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const bool ok = use_stage && (stage48 ? try_launch_staged<N4, 48, 3>(a, rows, G, st)
+                                              : try_launch_staged<N4, 32, 5>(a, rows, G, st));
+        if (!ok) launch<N4, 32, 4, 3>(a, rows, G, st);
     } else {
         if (!use_stage || !try_launch_staged<F8, 48, 3>(a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
     }
