@@ -114,28 +114,19 @@ __device__ __forceinline__ uint2 load_u2_checked(const uint8_t* p, bool aligned8
     return make_uint2(w[0], w[1]);
 }
 
+__device__ __forceinline__ uint4 h16x8_to_bf16x8(uint4 h) {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h.w));
+    return make_uint4(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y), pack_bf16(f2.x, f2.y), pack_bf16(f3.x, f3.y));
+}
+
 __device__ __forceinline__ void unpack16_nvfp4_to_smem(uint2 raw, uint8_t sc, __nv_bfloat16* dst) {
-    const float s = ::basalt::kernels::kv4_e4m3_value(sc) * 16384.0f;
-    uint4 out0, out1;
-    const uint32_t w0 = raw.x, w1 = raw.y;
-    out0.x = pack_bf16(::basalt::kernels::kv4_e2m1_value14(w0 & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14((w0 >> 4) & 15u) * s);
-    out0.y = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w0 >> 8) & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14((w0 >> 12) & 15u) * s);
-    out0.z = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w0 >> 16) & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14((w0 >> 20) & 15u) * s);
-    out0.w = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w0 >> 24) & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14(w0 >> 28) * s);
-    out1.x = pack_bf16(::basalt::kernels::kv4_e2m1_value14(w1 & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14((w1 >> 4) & 15u) * s);
-    out1.y = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w1 >> 8) & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14((w1 >> 12) & 15u) * s);
-    out1.z = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w1 >> 16) & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14((w1 >> 20) & 15u) * s);
-    out1.w = pack_bf16(::basalt::kernels::kv4_e2m1_value14((w1 >> 24) & 15u) * s,
-                       ::basalt::kernels::kv4_e2m1_value14(w1 >> 28) * s);
-    *reinterpret_cast<uint4*>(dst) = out0;
-    *reinterpret_cast<uint4*>(dst + 8) = out1;
+    const uint4 h0 = ::basalt::kernels::kv4_decode8(raw.x, sc);
+    const uint4 h1 = ::basalt::kernels::kv4_decode8(raw.y, sc);
+    *reinterpret_cast<uint4*>(dst) = h16x8_to_bf16x8(h0);
+    *reinterpret_cast<uint4*>(dst + 8) = h16x8_to_bf16x8(h1);
 }
 
 __device__ __forceinline__ uint4 load_u4_checked(const uint8_t* p, bool aligned16) {
