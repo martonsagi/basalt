@@ -26,6 +26,7 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+class PeerPrompt;
 class Session;
 struct Work;
 
@@ -116,7 +117,10 @@ public:
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
+    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+                 cudaStream_t st);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
@@ -180,6 +184,7 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false, first_pending_ = false;
+    std::unique_ptr<PeerPrompt> peer_;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

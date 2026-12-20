@@ -13,6 +13,7 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/peer_prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -143,6 +144,8 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    peer_ = std::make_unique<PeerPrompt>(m_);
+    if (!peer_->init(err)) return false;
     return open_bounce(err);
 }
 
@@ -230,6 +233,7 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
+    if (peer_) peer_->end(nullptr);
 }
 
 int PromptPath::pass_limit() const { return kPassChunks; }
@@ -262,11 +266,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         windows = true;
         return true;
     };
+    if (peer_ && peer_->eligible()) peer_->begin(rows_, st);
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const auto src = tier->locate(l, e);
+                n += (src.dev == nullptr && !(peer_ && peer_->owns(l, e)));
+            }
             most = std::max(most, n);
         }
         return most;
@@ -382,6 +390,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
+            if (!src.dev && peer_ && peer_->owns(l, e)) {
+                up[(size_t) l * NE + e] = nullptr;
+                dn[(size_t) l * NE + e] = nullptr;
+                continue;
+            }
             const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);
@@ -720,19 +733,26 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    const int32_t* local_ids = peer_ ? peer_->launch(l, route_act_, ids, rw, rows, st) : ids;
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, local_ids, rows,
                     (int64_t) rows * g.n_used, out, st);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
         if (l + 1 < g.n_moe) issue(l + 1, rows);
     }
+}
+
+void PromptPath::combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps,
+                         float* latn, cudaStream_t st) {
+    if (peer_) peer_->combine(l, ex_rows, rw, rows, norm, eps, latn, st);
+    else latent_combine(ex_rows, rw, rows, m_.geo().n_used, m_.geo().n_latent, norm, eps, latn, st);
 }
 
 }  // namespace basalt::models::mistral5
