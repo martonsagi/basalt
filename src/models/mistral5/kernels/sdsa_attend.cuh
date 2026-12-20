@@ -8,6 +8,7 @@
 #include "kernels/cuda/fp4_cvt.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -45,6 +46,11 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
@@ -114,19 +120,10 @@ __device__ __forceinline__ uint2 load_u2_checked(const uint8_t* p, bool aligned8
     return make_uint2(w[0], w[1]);
 }
 
-__device__ __forceinline__ uint4 h16x8_to_bf16x8(uint4 h) {
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
-    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h.z));
-    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h.w));
-    return make_uint4(pack_bf16(f0.x, f0.y), pack_bf16(f1.x, f1.y), pack_bf16(f2.x, f2.y), pack_bf16(f3.x, f3.y));
-}
-
 __device__ __forceinline__ void unpack16_nvfp4_to_smem(uint2 raw, uint8_t sc, __nv_bfloat16* dst) {
-    const uint4 h0 = ::basalt::kernels::kv4_decode8(raw.x, sc);
-    const uint4 h1 = ::basalt::kernels::kv4_decode8(raw.y, sc);
-    *reinterpret_cast<uint4*>(dst) = h16x8_to_bf16x8(h0);
-    *reinterpret_cast<uint4*>(dst + 8) = h16x8_to_bf16x8(h1);
+    // Store native FP16 outputs from kv4_decode8 directly into the 16-bit smem tile; Nvfp4 uses mma_f16.
+    *reinterpret_cast<uint4*>(dst) = ::basalt::kernels::kv4_decode8(raw.x, sc);
+    *reinterpret_cast<uint4*>(dst + 8) = ::basalt::kernels::kv4_decode8(raw.y, sc);
 }
 
 __device__ __forceinline__ uint4 load_u4_checked(const uint8_t* p, bool aligned16) {
@@ -236,12 +233,12 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     if constexpr (F == KvFmt::Nvfp4) {
         const float* qr = q + (size_t) r * ld_q;
         float* xs = reinterpret_cast<float*>(&sm.kv[0][0]);
-        __nv_bfloat16* qrot = &sm.kv[2][0];
+        __half* qrot = reinterpret_cast<__half*>(&sm.kv[2][0]);
         for (int h = 0; h < heads; ++h) {
             const float y = ::basalt::kernels::kv4_hadamard256(qr[(size_t) h * kSdsaHeadDim + tid], xs, tid);
-            qrot[(size_t) h * kSdsaHeadDim + tid] = __float2bfloat16_rn(y);
+            qrot[(size_t) h * kSdsaHeadDim + tid] = __float2half_rn(y);
         }
-        for (int h = heads; h < MAX_H; ++h) qrot[(size_t) h * kSdsaHeadDim + tid] = __float2bfloat16_rn(0.f);
+        for (int h = heads; h < MAX_H; ++h) qrot[(size_t) h * kSdsaHeadDim + tid] = __float2half_rn(0.f);
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
@@ -306,9 +303,11 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                 ldsm_x2(b0, b1, &sm.kv[wq * 8 + (lane & 7)][grp * 128 + ks * 16 + ((lane >> 3) & 1) * 8]);
                 if constexpr (MAX_H == 8) {
                     const uint32_t a4[4] = {qa[ks][0], 0u, qa[ks][1], 0u};
-                    mma_bf16(acc, a4, b0, b1);
+                    if constexpr (F == KvFmt::Nvfp4) mma_f16(acc, a4, b0, b1);
+                    else mma_bf16(acc, a4, b0, b1);
                 } else {
-                    mma_bf16(acc, qa[ks], b0, b1);
+                    if constexpr (F == KvFmt::Nvfp4) mma_f16(acc, qa[ks], b0, b1);
+                    else mma_bf16(acc, qa[ks], b0, b1);
                 }
             }
             const int kk = wq * 8 + 2 * t;
@@ -341,8 +340,14 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                 for (int e = 0; e < 2; ++e) {
                     const float pv = sv[e] == -INFINITY ? 0.f : expf(sv[e] - mn);
                     ps += pv;
-                    sm.p[0][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[0][kp + e]);
-                    sm.p[1][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[1][kp + e]);
+                    if constexpr (F == KvFmt::Nvfp4) {
+                        const __half hp = __float2half_rn(pv);
+                        *reinterpret_cast<__half*>(&sm.p[0][h][kp + e]) = hp;
+                        *reinterpret_cast<__half*>(&sm.p[1][h][kp + e]) = hp;
+                    } else {
+                        sm.p[0][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[0][kp + e]);
+                        sm.p[1][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[1][kp + e]);
+                    }
                 }
 #pragma unroll
                 for (int o2 = 8; o2; o2 >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o2);
@@ -393,11 +398,13 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                     ldsm_x2_t(b0, b1, &sm.kv[ks * 16 + (lane & 15)][grp * 128 + wq * 32 + j * 8]);
                     if constexpr (MAX_H == 8) {
                         float oc[4] = {o[j][0], o[j][1], 0.f, 0.f};
-                        mma_bf16(oc, pa, b0, b1);
+                        if constexpr (F == KvFmt::Nvfp4) mma_f16(oc, pa, b0, b1);
+                        else mma_bf16(oc, pa, b0, b1);
                         o[j][0] = oc[0];
                         o[j][1] = oc[1];
                     } else {
-                        mma_bf16(o[j], pa, b0, b1);
+                        if constexpr (F == KvFmt::Nvfp4) mma_f16(o[j], pa, b0, b1);
+                        else mma_bf16(o[j], pa, b0, b1);
                     }
                 }
             }
