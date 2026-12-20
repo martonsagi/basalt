@@ -762,6 +762,7 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     // stage the first layer alongside their execution and the router's products.
     if (first_pending_) {
         issue(0, rows);
+        if (g.n_moe > 1) issue(1, rows);
         first_pending_ = false;
     }
     bk::f32_to_bf16_bulk(x, route_act_, n, st);
@@ -831,8 +832,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
                     (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
-        // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) issue(l + 1, rows);
+        if (l + 2 < g.n_moe) issue(l + 2, rows);
     }
 }
 
