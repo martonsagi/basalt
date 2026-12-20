@@ -100,7 +100,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             direct = can_reach(cards[(size_t) m.card_of(kTapLayers[j])].dev, cards[0].dev);
         }
     }
-    const size_t bytes = direct ? flags : flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
+    const size_t bytes = direct ? flags : flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * act;
     void* p = nullptr;
     if (cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -134,7 +134,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         ret = static_cast<float*>(core::device_take(dev_bufs, x, ok));
         for (int j = 0; j < kTaps; ++j)
             if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0)
-                tap[(size_t) j] = static_cast<float*>(core::device_take(dev_bufs, x, ok));
+                tap[(size_t) j] = static_cast<uint16_t*>(core::device_take(dev_bufs, act, ok));
         if (!ok) {
             cudaGetLastError();
             err = "out of device memory for P2P split decode hand-off";
@@ -152,8 +152,8 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         at += x;
         for (int j = 0; j < kTaps; ++j)
             if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
-                tap[(size_t) j] = reinterpret_cast<float*>(at);
-                at += x;
+                tap[(size_t) j] = reinterpret_cast<uint16_t*>(at);
+                at += act;
             }
     }
     basalt::log::info("basalt museglimmer", "split decode hand-off: p2p_decode=%s (%d cards, %d remote taps)",
@@ -194,13 +194,13 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
     bk::copy_from_mapped(h.act, static_cast<const float*>(x.act), n / 2, stream_);
     bk::signal_flag(h.flag, 1, stream_);
     bk::wait_flag_ge(sp.ret_flag, 1, stream_);
-    for (int j = 0; j < kTaps; ++j)   // the later cards' taps, in j order after the main card's
+    for (int j = 0; j < kTaps; ++j)   // the later cards' taps (BF16), in j order after the main card's
         if (sp.tap[(size_t) j]) {
             if (sp.p2p_decode) {
-                drafter_tap(j, sp.tap[(size_t) j], rows);
+                drafter_tap_packed(j, sp.tap[(size_t) j], rows);
             } else {
-                bk::copy_from_mapped(x.mlp, sp.tap[(size_t) j], n, stream_);
-                drafter_tap(j, x.mlp, rows);
+                bk::copy_from_mapped(x.mlp, reinterpret_cast<const float*>(sp.tap[(size_t) j]), n / 2, stream_);
+                drafter_tap_packed(j, x.mlp, rows);
             }
         }
     if (head <= 0) return;

@@ -11,16 +11,22 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-// A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
-void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
-              const wg::Workspace& ws, cudaStream_t s) {
-    wg::pack(x, E, E, rows, act, s);
+// A tap's already-packed BF16 rows through its block of the feature projection, added into `dacc` (tap 0 writes it).
+void tap_into_packed(const DraftWeights& w, int j, const void* act, int rows, int E, float* dacc, float* tmp,
+                     const wg::Workspace& ws, cudaStream_t s) {
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = E;
     c.m[0] = {w.fc[j].w, w.fc[j].rows, w.fc[j].scale, j == 0 ? dacc : tmp, E};
     wg::gemm(c, act, rows, ws, s);
     if (j > 0) bk::add_scaled(dacc, tmp, nullptr, (int64_t) rows * E, s);
+}
+
+// A tap's rows (bf16 in `act`) through its block of the feature projection, added into `dacc` (tap 0 writes it).
+void tap_into(const DraftWeights& w, int j, const float* x, int rows, int E, void* act, float* dacc, float* tmp,
+              const wg::Workspace& ws, cudaStream_t s) {
+    wg::pack(x, E, E, rows, act, s);
+    tap_into_packed(w, j, act, rows, E, dacc, tmp, ws, s);
 }
 
 // The context of n rows (dacc: their projected taps) into the session's rings at pos ..
@@ -38,6 +44,12 @@ void Session::drafter_tap(int j, const float* x, int rows) {
     if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
     DraftScratch& d = x_->draft;
     tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
+}
+
+void Session::drafter_tap_packed(int j, const void* act, int rows) {
+    if (!m_.has_drafter() || (view_ && no_context(*view_))) return;
+    DraftScratch& d = x_->draft;
+    tap_into_packed(m_.drafter(), j, act, rows, g_.n_embd, d.dacc, d.dtmp, x_->ws, stream_);
 }
 
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
