@@ -156,9 +156,9 @@ public:
     /// short by (ExpertTier::reclaim).
     uint64_t caches_held() const;
     int reserve_mib() const { return reserve_mib_; }
-    /// Device bytes KV growth leaves free for a prompt chunk: a full-width chunk's buffers and the staging of the experts
-    /// off the card, less what the open prompt path already holds; 0 when the card holds only copies, which a prompt
-    /// borrows instead.
+    /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
+    /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
+    /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
 
 private:
