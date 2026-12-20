@@ -97,6 +97,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     const int e = ids[p];
     if (e < 0 || tab[e]) return;
     const bool peer = link.has != nullptr && link.has[e];   // the peer card's pair: its flag was waited for (peer_wait)
+    if (peer && link.compact) return;                       // compact peer mode: reduced into link.partial, added in latent_combine_peer
     __shared__ uint32_t taken;
     if (threadIdx.x == 0)
         taken = peer ? load_flag(link.done) >= load_flag(link.sent) : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);

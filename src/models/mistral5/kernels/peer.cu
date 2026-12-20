@@ -1,6 +1,7 @@
 // src/models/mistral5/kernels/peer.cu - the exchange between the main card and a second card (kernels.hpp, PeerLink and
 // PeerChain). The second card runs these too, so the file is compiled for the older architectures a peer build covers.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include "peer_flags.cuh"
 
@@ -12,7 +13,9 @@
 namespace basalt::models::mistral5 {
 namespace {
 
+namespace bk = basalt::kernels;
 constexpr int kRingThreads = 256;
+constexpr int kMaxSlots = 16;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -98,6 +101,68 @@ __global__ void __launch_bounds__(kRingThreads) peer_return_kernel(PeerChain c, 
     __threadfence_system();
 }
 
+// Compact send: ids [pairs], rw [pairs], and q8_1 rows [n4 float4s] (3.55x smaller than FP32 lat).
+__global__ void __launch_bounds__(kRingThreads) peer_send_compact_kernel(PeerLink l, const int32_t* __restrict__ ids,
+                                                                         const float* __restrict__ rw,
+                                                                         const float4* __restrict__ exq, int pairs,
+                                                                         int n4) {
+    const int stride = gridDim.x * kRingThreads, first = blockIdx.x * kRingThreads + threadIdx.x;
+    for (int i = first; i < pairs; i += stride) {
+        l.ids[i] = ids[i];
+        l.rw[i] = rw[i];
+    }
+    float4* to = reinterpret_cast<float4*>(l.exq);
+    for (int i = first; i < n4; i += stride) to[i] = exq[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(l.arrive, 1u) == gridDim.x - 1) {
+        atomicExch(l.arrive, 0u);
+        const unsigned long long v = load_flag(l.sent) + 1;
+        store_flag(l.sent, v);
+        __threadfence_system();
+        store_flag(l.go, v);
+    }
+}
+
+// Compact return: one block per row reduces peer-owned experts weighted by rw into partial[r][width] on the main card.
+template <bool Full>
+__global__ void __launch_bounds__(kRingThreads) peer_return_reduced_kernel(
+    PeerChain c, const float* __restrict__ out, const int32_t* __restrict__ ids, const float* __restrict__ rw,
+    const unsigned long long* __restrict__ tab, float* __restrict__ partial, int rows, int k, int width) {
+    bk::pdl_wait();
+    if (!c.live) return;
+    constexpr int K = Full ? 10 : kMaxSlots;
+    if constexpr (Full) k = 10, width = 3 * kRingThreads;
+    const int r = (int) blockIdx.x;
+    const int count = Full ? 3 : (width + kRingThreads - 1 - (int) threadIdx.x) / kRingThreads;
+    float wj[K];
+    bool active[K];
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int32_t e = (Full || j < k) ? ids[(size_t) r * k + j] : -1;
+        const bool ok = e >= 0 && tab[e] != 0;
+        active[j] = ok;
+        wj[j] = ok ? rw[(size_t) r * k + j] : 0.f;
+    }
+    float* dst = partial + (size_t) r * width;
+    for (int cc = 0; cc < count; ++cc) {
+        const int i = (int) threadIdx.x + cc * kRingThreads;
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < K; ++j)
+            if (active[j]) v += wj[j] * out[((size_t) r * k + j) * width + i];
+        dst[i] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    __threadfence_system();
+    if (atomicAdd(c.arrive, 1u) != (unsigned) rows - 1) return;
+    atomicExch(c.arrive, 0u);
+    if (*c.lost) return;
+    store_flag(c.done, load_flag(c.last));
+    __threadfence_system();
+}
+
 }  // namespace
 
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream) {
@@ -107,6 +172,18 @@ void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int row
     peer_send_kernel<<<rows > 8 ? 16 : 4, kRingThreads, 0, (cudaStream_t) stream>>>(link, ids, reinterpret_cast<const float4*>(x), rows * k,
                                                                     rows * width / 4);
     check("peer_send");
+}
+
+void peer_send_compact(const PeerLink& link, const int32_t* ids, const float* rw, const void* exq, int rows, int k,
+                       int width, void* stream) {
+    if (rows <= 0) return;
+    const size_t row_bytes = (size_t) (width / 32) * 36u;
+    if (rows > kPeerRows || rows * k > kPeerPairs || width % 32 != 0 || row_bytes % 16 != 0 || (uintptr_t) exq % 16 != 0)
+        throw std::runtime_error("mistral5 peer_send_compact: rows, pairs, width or alignment");
+    const int n4 = (int) ((size_t) rows * row_bytes / 16u);
+    peer_send_compact_kernel<<<rows > 8 ? 16 : 4, kRingThreads, 0, (cudaStream_t) stream>>>(
+        link, ids, rw, reinterpret_cast<const float4*>(exq), rows * k, n4);
+    check("peer_send_compact");
 }
 
 void peer_wait(const PeerLink& link, void* stream, const void* warm, size_t warm_bytes) {
@@ -129,6 +206,20 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
     peer_return_kernel<<<(pairs + kReturnWarps - 1) / kReturnWarps, kRingThreads, 0, (cudaStream_t) stream>>>(c, reinterpret_cast<const float4*>(out),
                                                                           reinterpret_cast<float4*>(rows), dst, start, n_groups, width / 4, pairs);
     check("peer_return");
+}
+
+void peer_return_reduced(const PeerChain& c, const float* out, const int32_t* ids, const float* rw,
+                         const unsigned long long* tab, float* partial, int rows, int k, int width, void* stream) {
+    if (rows <= 0) return;
+    if (rows > kPeerRows || k > kMaxSlots || (c.live && c.arrive == nullptr))
+        throw std::runtime_error("mistral5 peer_return_reduced: rows, k or counter");
+    if (k == 10 && width == 3 * kRingThreads)
+        bk::launch_pdl(peer_return_reduced_kernel<true>, dim3((unsigned) rows), dim3(kRingThreads), 0, (cudaStream_t) stream,
+                       c, out, ids, rw, tab, partial, rows, k, width);
+    else
+        bk::launch_pdl(peer_return_reduced_kernel<false>, dim3((unsigned) rows), dim3(kRingThreads), 0, (cudaStream_t) stream,
+                       c, out, ids, rw, tab, partial, rows, k, width);
+    check("peer_return_reduced");
 }
 
 }  // namespace basalt::models::mistral5

@@ -79,6 +79,10 @@ void latent_add_norm(const float* local, const float* peer, int rows, int width,
 /// out[r] = rms(local[r] + float(peer[r])) * norm (BF16 peer partial).
 void latent_add_norm_bf16(const float* local, const uint16_t* peer, int rows, int width, const float* norm, float eps,
                           float* out, void* stream);
+/// out[r] = rms(sum_{j: !(peer_has[ids[r*k+j]])} w[r][j] * e[r * k + j] + partial[r]) * norm (compact decode peer merge).
+void latent_combine_peer(const float* e, const int32_t* ids, const uint8_t* peer_has, const float* w,
+                         const float* partial, int rows, int k, int width, const float* norm, float eps, float* out,
+                         void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
@@ -120,6 +124,10 @@ struct PeerLink {
     const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
     const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+    float* rw = nullptr;                        ///< the peer's [kPeerPairs] routing weights (compact mode)
+    uint8_t* exq = nullptr;                     ///< the peer's [kPeerRows * q8_row_bytes] q8_1 inputs (compact mode)
+    const float* partial = nullptr;             ///< this card's [kPeerRows][width] peer partial sums (compact mode)
+    bool compact = false;                       ///< send q8_1 + rw and return reduced [rows][width] partial sums
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {
@@ -133,6 +141,9 @@ struct PeerChain {
 };
 /// Main card: stores ids [rows * k] and x [rows][width] into the peer and raises its flag for the layer.
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream);
+/// Main card (compact): stores ids [rows * k], rw [rows * k], and pre-quantized q8_1 rows into the peer and raises go.
+void peer_send_compact(const PeerLink& link, const int32_t* ids, const float* rw, const void* exq, int rows, int k,
+                       int width, void* stream);
 /// Main card: waits for the peer's flag of the layer's last send (the last layer's, once the window is done). With `warm`,
 /// more blocks pull `warm_bytes` from it into L2 while the flag is awaited (the next weights to read).
 void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
@@ -144,6 +155,9 @@ void peer_take(const PeerChain& c, void* stream);
 /// entry stores its row, the other rows of `rows` stay as they were, and the last block to finish raises the flag.
 void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
                  const int32_t* n_groups, int pairs, int width, void* stream);
+/// Peer card (compact): reduces peer experts weighted by rw into partial [rows][width] on the main card and raises done.
+void peer_return_reduced(const PeerChain& c, const float* out, const int32_t* ids, const float* rw,
+                         const unsigned long long* tab, float* partial, int rows, int k, int width, void* stream);
 
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.

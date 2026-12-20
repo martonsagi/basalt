@@ -159,6 +159,49 @@ __global__ void __launch_bounds__(kThreads) latent_add_norm_kernel(const float* 
     }
 }
 
+template <bool Full>
+__global__ void __launch_bounds__(kThreads) latent_combine_peer_kernel(const float* __restrict__ e,
+                                                                       const int32_t* __restrict__ ids,
+                                                                       const uint8_t* __restrict__ peer_has,
+                                                                       const float* __restrict__ w,
+                                                                       const float* __restrict__ partial, int k, int width,
+                                                                       const float* __restrict__ norm, float eps,
+                                                                       float* __restrict__ out) {
+    bk::pdl_wait();
+    constexpr int K = Full ? 10 : kMaxSlots;
+    if constexpr (Full) k = 10, width = 3 * kThreads;
+    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
+    float saved[3];
+    const int r = blockIdx.x;
+    float* o = out + (size_t) r * width;
+    const float* p = partial + (size_t) r * width;
+    float wj[K];
+    bool active[K];
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int32_t id = (Full || j < k) ? ids[(size_t) r * k + j] : -1;
+        const bool ok = (Full || j < k) && !(id >= 0 && peer_has[id] != 0);
+        active[j] = ok;
+        wj[j] = ok ? w[(size_t) r * k + j] : 0.f;
+    }
+    float ss = 0.f;
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        float v = __ldcv(p + i);
+#pragma unroll
+        for (int j = 0; j < K; ++j)
+            if (active[j]) v += wj[j] * e[((size_t) r * k + j) * width + i];
+        if constexpr (Full) saved[c] = v;
+        else o[i] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
+    }
+}
+
 }  // namespace
 
 void split_expert_ids(const int32_t* ids, const uint8_t* is_peer, int n_pairs, int32_t* ids_local, int32_t* ids_peer,
@@ -243,6 +286,20 @@ void latent_add_norm_bf16(const float* local, const uint16_t* peer, int rows, in
         bk::launch_pdl(latent_add_norm_kernel<uint16_t, false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream,
                        local, peer, width, norm, eps, out);
     check("latent_add_norm_bf16");
+}
+
+void latent_combine_peer(const float* e, const int32_t* ids, const uint8_t* peer_has, const float* w,
+                         const float* partial, int rows, int k, int width, const float* norm, float eps, float* out,
+                         void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine_peer: more than 16 slots a row");
+    if (k == 10 && width == 3 * kThreads)
+        bk::launch_pdl(latent_combine_peer_kernel<true>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, ids,
+                       peer_has, w, partial, k, width, norm, eps, out);
+    else
+        bk::launch_pdl(latent_combine_peer_kernel<false>, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, ids,
+                       peer_has, w, partial, k, width, norm, eps, out);
+    check("latent_combine_peer");
 }
 
 }  // namespace basalt::models::mistral5
