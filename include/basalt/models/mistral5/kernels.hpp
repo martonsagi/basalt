@@ -58,6 +58,15 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
+/// Splits routing ids [n_pairs] by is_peer[id]: peer experts go to ids_peer (-1 in ids_local), local experts vice versa.
+void split_expert_ids(const int32_t* ids, const uint8_t* is_peer, int n_pairs, int32_t* ids_local, int32_t* ids_peer,
+                      void* stream);
+/// partial[r] = sum_{j: ids[r*k+j] >= 0} w[r][j] * e[r * k + j]: peer-side weighted reduction before transfer.
+void latent_partial_sum(const float* e, const int32_t* ids, const float* w, int rows, int k, int width, float* partial,
+                        void* stream);
+/// out[r] = rms(sum_{j: ids_local[r*k+j] >= 0} w[r][j] * e[r * k + j] + partial[r]) * norm.
+void latent_combine_add(const float* e, const int32_t* ids_local, const float* w, const float* partial, int rows, int k,
+                        int width, const float* norm, float eps, float* out, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
@@ -106,6 +115,7 @@ struct PeerChain {
     unsigned long long* last = nullptr;         ///< the go value the last window took
     unsigned long long* done = nullptr;         ///< the main card's flag
     volatile int32_t* lost = nullptr;
+    unsigned* arrive = nullptr;                 ///< this card's block counter of the return (zero between windows)
     int layer = 0;
     int live = 0;                               ///< 0: no waits and no stores (a warm-up launch loads the kernels)
 };
@@ -116,9 +126,12 @@ void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int row
 void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
 /// Peer card: waits for the layer's next go and takes it.
 void peer_take(const PeerChain& c, void* stream);
-/// Peer card: `bytes` of `out` (the grouped kernels' rows by pair) to `rows` on the main card (device `to`) through the copy
-/// engines (a kernel storing across the link is several times slower), then the main card's flag. `from`: this card.
-void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream);
+/// Peer card: the rows of the pairs this card computed, from `out` (the grouped kernels' rows by pair, `width` floats each)
+/// to the same pairs' rows of `rows` on the main card, then the main card's flag. The pairs are the entries of moe_plan's
+/// plan on this card (start[*n_groups] of them, entry i the pair dst[i]; `pairs` is the plan's rows * k): a warp an
+/// entry stores its row, the other rows of `rows` stay as they were, and the last block to finish raises the flag.
+void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
+                 const int32_t* n_groups, int pairs, int width, void* stream);
 
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
@@ -253,6 +266,14 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// kv_store and idx_prepare of a batch window's rows in one launch each, every row into its own session's cache: row r's
+/// cache bases are row_kv[r] (keys and values) and row_ik[r] (indexer keys); `c` gives the format and the cell stride, the
+/// same for every cache. Each row is the bits of the per-cache launches.
+void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const uint8_t* const* row_kv,
+                   const SdsaCache& c, void* stream);
+void idx_prepare_rows(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+                      const int32_t* pos, int rows, int heads, float head_scale, const uint8_t* const* row_ik,
+                      const SdsaCache& c, float* qf, float* qw, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

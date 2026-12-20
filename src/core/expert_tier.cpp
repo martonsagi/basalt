@@ -74,6 +74,8 @@ ExpertTier::~ExpertTier() {
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
+    if (sparse_down_copy_scratch_) cudaFree(sparse_down_copy_scratch_);
+    if (sparse_down_fetch_scratch_) cudaFree(sparse_down_fetch_scratch_);
 }
 
 uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {
@@ -448,7 +450,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (s_.victim_half_life > 0) {
+        if (s_.admit_ratio > 0.0f || s_.admit_floor > 0.0f)
+            heat_.assign((size_t) n_layers_ * n_expert_, 0.0f);
+        else
+            looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    }
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
@@ -614,6 +621,7 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     };
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
+    p->set_lead_quantizer(s_.lead_quantizer);
     bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
     if (ok) {
         const auto& lay = kernels::cpu::expert_layout();

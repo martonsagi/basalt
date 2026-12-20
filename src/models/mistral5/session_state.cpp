@@ -91,7 +91,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
 bool Session::take_back(std::string& err) {
     core::ExpertTier* const tier = m_.tier();
     std::string r;
-    if (!tier->reclaim(r, true))
+    if (!tier->reclaim(r, true, nullptr, m_.caches_held()))
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
     tier->grow();
     return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
@@ -192,6 +192,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
+    vhead_.record(false, 0);
     stale_ = false;
     return {};
 }

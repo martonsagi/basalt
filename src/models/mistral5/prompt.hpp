@@ -26,6 +26,7 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+class PeerPrompt;
 class Session;
 struct Work;
 
@@ -66,8 +67,9 @@ public:
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
-    /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows and `scores` floats of attention
+    /// scores, beside its margin.
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, int64_t scores);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
@@ -116,7 +118,10 @@ public:
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
+    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+                 cudaStream_t st);
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
@@ -133,13 +138,17 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
+    static constexpr int kUnpermChunks = 4;
     cudaStream_t copy_ = nullptr;
+    cudaStream_t unperm_st_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    cudaEvent_t unperm_ev_[kUnpermChunks] = {};
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    int64_t scores_ = 0;                // the floats of the open buffers' attention scores
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
@@ -152,6 +161,8 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
+    uint8_t* unperm_scr_ = nullptr;
+    int unperm_slots_ = 0;
     int stage_n_ = 0;
     struct Staged {
         int k;
@@ -180,6 +191,7 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false, first_pending_ = false;
+    std::unique_ptr<PeerPrompt> peer_;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,6 +31,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_batch, at most, in one call (the matvec parity test's widest window)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
@@ -61,10 +63,17 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
+/// The floats of a prompt chunk's attention scores: 64 MiB on any card.
+inline constexpr int64_t kPromptScores = 1 << 24;
+/// The same with room on the card: 128 rows a pass at the whole context (512 MiB at 1M positions). 64 MiB hold 32 rows at
+/// 512K positions and 16 at 1M, half of the scoring kernel's 32.
+inline int64_t wide_prompt_scores(int64_t context) { return std::max(kPromptScores, 128 * context); }
+
 struct PromptBuffers;
-/// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
-uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
+/// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated. `scores`: the floats its
+/// attention scores take.
+uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share, int64_t scores = kPromptScores);
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs, int64_t scores = kPromptScores);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
@@ -87,6 +96,8 @@ struct Drafts {
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+class Session;
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
@@ -101,9 +112,22 @@ struct BatchScratch {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
+    /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
+    /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
+    struct History {
+        struct Item {
+            Session* s;
+            int row0, rows;
+        };
+        bool on = false;
+        int rows = 0, cap = 0;
+        std::vector<int32_t> tok, pos;
+        std::vector<Item> items;
+    } hist;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    const uint8_t** row_ik = nullptr;     // device [same][kBatchCap]: each row's indexer keys' cache (right after row_kv's)
+    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][2][...]: the staging of both tables
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
@@ -111,6 +135,7 @@ struct BatchScratch {
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
+    bool vhead = false;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -138,6 +163,12 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return kRows; }
+    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
+    int prompt_fold_window() const override { return kRows; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    bool prompt_fold_headless() const override { return true; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -225,15 +256,19 @@ private:
     model::Result ensured(int64_t positions);
     bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
+    // session_decode.cpp
+    bool can_use_vhead(const model::DecodeRequest& r, int ncols, bool want_logits) const;
+    bool ensure_exact_head(std::string& err);
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                 bool use_vhead = false);
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool use_vhead = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -254,6 +289,9 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
+    bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
+    bool history_flush(std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
@@ -289,6 +327,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
@@ -305,6 +344,7 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
+    VheadLazyState vhead_;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
