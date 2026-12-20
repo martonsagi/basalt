@@ -244,6 +244,7 @@ class MuseGlimmer(Dialect):
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
+    late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
     call_newlines = 0
     image_pad = IMAGE_PAD
@@ -289,7 +290,9 @@ class MuseGlimmer(Dialect):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls):
-        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS)}
+        # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as
+        # a marker; marked, they are encoded as text anyway, and code and HTML arrive as they were written
+        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS + ("<|", "<image>", "<video>"))}
         tags = {**frontend.literal_tags(controls), **own}
         return dict(sorted(tags.items(), key=lambda kv: -len(kv[0])))
 
