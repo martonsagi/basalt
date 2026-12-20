@@ -28,6 +28,7 @@ struct SplitShared {
         cudaStream_t stream = nullptr;     ///< the card's windows and prompt chunks
         std::unique_ptr<Shared> sh;        ///< its forward scratch (no head) and its prompt path
         cudaEvent_t done = nullptr;        ///< a prompt chunk's layers on it are done
+        cudaEvent_t copied_in = nullptr;   ///< a prompt chunk's P2P inputs from the previous card have landed
     };
     std::vector<Card> cards;               ///< [card]; [0] the main card's: its event only (the sessions' scratch is Shared)
     /// What card c (>= 1) reads from the card before it: the residual [rows][n_embd] fp32, the next layer's attention input
@@ -38,12 +39,13 @@ struct SplitShared {
         uint32_t* flag = nullptr;
     };
     std::vector<Hand> into;
-    float* ret = nullptr;                  ///< the last card's final-normed rows [rows][n_embd] fp32, back to the main card
-    /// With a drafter: tap j's rows [rows][n_embd] fp32 when its layer is on a later card (the main card runs its block after
+    uint16_t* ret = nullptr;               ///< the last card's final-normed head rows [head][n_embd] bf16, back to the main card
+    /// With a drafter: tap j's rows [rows][n_embd] bf16 when its layer is on a later card (the main card runs its block after
     /// the rows come back, in j order); else null.
     std::vector<uint16_t*> tap;
     uint32_t* ret_flag = nullptr;
     bool p2p_decode = false;               ///< payloads written directly into receiver device VRAM (flags stay mapped)
+    bool pipe_prompt = true;               ///< overlap prompt chunks across split cards (BASALT_GLIMMER_SPLIT_PIPE=0 disables)
     std::vector<void*> dev_bufs;           ///< device allocations on cards[0] for ret and tap when p2p_decode
     std::vector<void*> host;               ///< the page-locked allocations
     /// The batch windows' graphs (one a card) by composition: a split runs its windows itself (BatchSession::batch_captured).
