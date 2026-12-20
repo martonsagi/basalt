@@ -91,6 +91,8 @@ public:
     /// The drafter's view of the target's states: tap j (0..kTaps-1) is the residual after layer kTapLayers[j], `rows`
     /// fp32 rows of n_embd at `x`, projected into the scratch's tap sum (drafter.cpp). A no-op without a drafter.
     void drafter_tap(int j, const float* x, int rows);
+    /// Same as drafter_tap, for rows already packed to BF16 (e.g., remote split taps).
+    void drafter_tap_packed(int j, const void* act, int rows);
 
     int batch_rows() const override { return sh_->R; }
     /// From kOneRowSlots running slots a round takes one row a slot, no drafts: the drafter's passes (a block of 16 rows

@@ -41,7 +41,7 @@ struct SplitShared {
     float* ret = nullptr;                  ///< the last card's final-normed rows [rows][n_embd] fp32, back to the main card
     /// With a drafter: tap j's rows [rows][n_embd] fp32 when its layer is on a later card (the main card runs its block after
     /// the rows come back, in j order); else null.
-    std::vector<float*> tap;
+    std::vector<uint16_t*> tap;
     uint32_t* ret_flag = nullptr;
     bool p2p_decode = false;               ///< payloads written directly into receiver device VRAM (flags stay mapped)
     std::vector<void*> dev_bufs;           ///< device allocations on cards[0] for ret and tap when p2p_decode

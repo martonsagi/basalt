@@ -215,7 +215,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
-            else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+            else if (sh_->split->tap[(size_t) j]) {   // [split] pack to BF16 on peer card (x.mlp is dead after ffn_end)
+                wg::pack(x.x, E, E, rows, x.mlp, st);
+                bk::copy_from_mapped(reinterpret_cast<float*>(sh_->split->tap[(size_t) j]), x.mlp, (int64_t) rows * E / 2, st);
+            }
         }
     }
 }
