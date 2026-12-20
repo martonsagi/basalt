@@ -191,6 +191,7 @@ struct AttnPrompt {
     float* out = nullptr;                ///< [rows][n_head][hd]
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+void attn_prompt_free_stage();
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 

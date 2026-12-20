@@ -154,6 +154,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
 void PromptPath::park() {
     if (!base_) return;
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
+    attn_prompt_free_stage();
     cudaFree(base_);
     base_ = nullptr;
 }

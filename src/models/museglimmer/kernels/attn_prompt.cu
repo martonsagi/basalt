@@ -18,7 +18,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -545,38 +547,49 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
 
-// Allocate a temporary stream-ordered fp16 staging buffer for one global layer's K and V cells; returns null if
-// unsupported, capturing, or insufficient free device memory so the caller falls back to inline conversion.
-void* alloc_stage_async(size_t need, cudaStream_t st) {
+// Reusable per-device fp16 staging buffer for long global quantized prompts (avoids per-layer cudaMemGetInfo /
+// cudaMallocAsync / cudaFreeAsync round-trips across all 13 global layers per chunk). Freed on PromptPath::park().
+struct StageSlot {
+    void* ptr = nullptr;
+    size_t cap = 0;
+};
+static std::mutex g_stage_mu;
+static std::array<StageSlot, 16> g_stage_slots{};
+
+void* take_stage_buf(size_t need, cudaStream_t st, bool& owned) {
+    owned = false;
     constexpr size_t kMaxStageBytes = 512ull << 20;
     constexpr size_t kMinFreeHeadroom = 128ull << 20;
     if (need == 0 || need > kMaxStageBytes) return nullptr;
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) return nullptr;
-    int dev = 0, pools_ok = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&pools_ok, cudaDevAttrMemoryPoolsSupported, dev) != cudaSuccess || !pools_ok) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= (int) g_stage_slots.size()) {
         cudaGetLastError();
         return nullptr;
     }
+    std::lock_guard<std::mutex> lk(g_stage_mu);
+    StageSlot& slot = g_stage_slots[(size_t) dev];
+    if (slot.ptr && slot.cap >= need) return slot.ptr;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
-    uint64_t pool_reserved = 0, pool_used = 0;
-    cudaMemPool_t pool = nullptr;
-    if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
-        (void) cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &pool_reserved);
-        (void) cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &pool_used);
+    if (free_b + slot.cap < need + kMinFreeHeadroom) return nullptr;
+    if (slot.ptr) {
+        cudaStreamSynchronize(st);
+        cudaFree(slot.ptr);
+        slot.ptr = nullptr;
+        slot.cap = 0;
     }
-    const size_t pool_cached = pool_reserved > pool_used ? (size_t) (pool_reserved - pool_used) : 0;
-    if (free_b + pool_cached < need + kMinFreeHeadroom) return nullptr;
     void* buf = nullptr;
-    if (cudaMallocAsync(&buf, need, st) != cudaSuccess) {
+    if (cudaMalloc(&buf, need) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
+    slot.ptr = buf;
+    slot.cap = need;
     return buf;
 }
 
@@ -587,7 +600,8 @@ bool try_launch_staged(PromptArgs a, int rows, int G, cudaStream_t st) {
     const int n_kv = a.sh.n_kv;
     const size_t half_bytes = (size_t) cells * n_kv * HD * sizeof(__half);
     const size_t aligned_half = (half_bytes + 255u) & ~size_t(255u);
-    void* buf = alloc_stage_async(2 * aligned_half, st);
+    bool owned = false;
+    void* buf = take_stage_buf(2 * aligned_half, st, owned);
     if (!buf) return false;
     __half* k_out = static_cast<__half*>(buf);
     __half* v_out = reinterpret_cast<__half*>(static_cast<uint8_t*>(buf) + aligned_half);
@@ -605,14 +619,29 @@ bool try_launch_staged(PromptArgs a, int rows, int G, cudaStream_t st) {
     try {
         launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
     } catch (...) {
-        cudaFreeAsync(buf, st);
+        if (owned) cudaFreeAsync(buf, st);
         throw;
     }
-    cudaFreeAsync(buf, st);
+    if (owned) cudaFreeAsync(buf, st);
     return true;
 }
 
 }  // namespace
+
+void attn_prompt_free_stage() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= (int) g_stage_slots.size()) {
+        cudaGetLastError();
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_stage_mu);
+    StageSlot& slot = g_stage_slots[(size_t) dev];
+    if (slot.ptr) {
+        cudaFree(slot.ptr);
+        slot.ptr = nullptr;
+        slot.cap = 0;
+    }
+}
 
 void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     if (rows <= 0) return;
