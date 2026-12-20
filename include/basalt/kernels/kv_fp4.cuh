@@ -81,13 +81,20 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
 }
 
 // The normalized Hadamard transform of a block's 256 values, one per thread, through shared memory `xs` (256 floats).
+// Stages 1..16 run in-warp via __shfl_xor_sync (zero barriers); stages 32..128 cross warps via xs (7 barriers vs 18).
 // Every thread of the block calls it; it returns the thread's transformed value.  Orthonormal and its own inverse.
 __device__ __forceinline__ float kv4_hadamard256(float y, float* xs, int d) {
+    float v = y;
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, v, h);
+        v = (d & h) ? other - v : v + other;
+    }
     __syncthreads();   // xs may still be read by the caller's previous step
-    xs[d] = y;
+    xs[d] = v;
     __syncthreads();
 #pragma unroll
-    for (int h = 1; h < 256; h <<= 1) {
+    for (int h = 32; h < 256; h <<= 1) {
         const float a = xs[d], b = xs[d ^ h];
         __syncthreads();
         xs[d] = (d & h) ? b - a : a + b;
