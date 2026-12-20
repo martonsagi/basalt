@@ -6,6 +6,8 @@
 #include "../load/split_budget.hpp"
 #include "engine.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -297,14 +299,21 @@ int Engine::init_prompt() {
         const int64_t pf_rows = std::min<int64_t>(16384, o.prefill_chunk);
         const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
         const int pf_f32_elems = tp_pf_f32_elems(o.prefill_chunk);
-        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
+        const bool hybrid_on = [] {
+            const char* env = std::getenv("BASALT_QWEN4_TP_HYBRID");
+            return !(env && env[0] == '0' && env[1] == '\0');
+        }();
+        const bool use_hybrid = hybrid_on && o.tensor_link.empty() && tp.link == basalt::kernels::TpLink::P2P;
+        const basalt::kernels::TpLink dec_link = use_hybrid ? basalt::kernels::TpLink::Host : tp.link;
+        if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, dec_link, err) ||
             !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
             basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
             return 1;
         }
         tp.sync_ready = true;
-        basalt::log::info("basalt serve", "TP=2 sync over %s ready (decode %d f32 elems a slot, prompt %lld)",
-                          basalt::kernels::tp_link_name(tp.link), dec_max_elems, (long long) pf_sliced_elems);
+        basalt::log::info("basalt serve", "TP=2 sync ready (decode=%s %d f32 elems, prompt=%s %lld)",
+                          basalt::kernels::tp_link_name(dec_link), dec_max_elems,
+                          basalt::kernels::tp_link_name(tp.link), (long long) pf_sliced_elems);
     }
     for (;;) {
         const int r = init_prompt_paths();
