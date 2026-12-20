@@ -33,6 +33,7 @@ constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin =
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    bool tiled = false;   ///< native_mxfp8_pack_tiles order for both prompt and window products
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -165,6 +166,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
+    void tile_weights();
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
