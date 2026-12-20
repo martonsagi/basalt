@@ -385,7 +385,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
             return nullptr;
         }
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
-    cudaMemset(p.d_log, 0xff, log_bytes);
+    cudaMemset(p.d_log, 0xff, p.log_bytes(rows_cap));
     *p.bell = MoeBell{};
     tier.settle();
     if (!tier.peers().empty()) {
