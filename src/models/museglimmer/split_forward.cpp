@@ -74,24 +74,30 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     for (int j = 0; j < kTaps; ++j) taps += m.has_drafter() && m.card_of(kTapLayers[j]) > 0;
     const char* p2p_env = std::getenv("BASALT_GLIMMER_P2P_DECODE");
     bool direct = !(p2p_env && p2p_env[0] == '0' && p2p_env[1] == '\0') && n > 1;
-    auto can_reach = [](int from, int to, cudaStream_t st) {
+    auto can_reach = [](int from, int to) {
         if (from == to) return true;
         int can = 0;
         const core::OnDevice on(from);
-        const bool ok = cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can != 0 &&
-                        core::peer_copy_verified(to, st);
+        if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) {
+            cudaGetLastError();
+            basalt::log::info("basalt museglimmer", "split p2p check: %d->%d can_access=0", from, to);
+            return false;
+        }
+        cudaStream_t tmp = nullptr;
+        bool ok = false;
+        if (cudaStreamCreateWithFlags(&tmp, cudaStreamNonBlocking) == cudaSuccess) {
+            ok = core::peer_copy_verified(to, tmp);
+            cudaStreamDestroy(tmp);
+        }
         cudaGetLastError();
+        if (!ok) basalt::log::info("basalt museglimmer", "split p2p check: %d->%d peer_copy_verified=0", from, to);
         return ok;
     };
-    for (int c = 1; direct && c < n; ++c) {
-        direct = can_reach(cards[(size_t) c - 1].dev, cards[(size_t) c].dev,
-                           c == 1 ? nullptr : cards[(size_t) c - 1].stream);
-    }
-    if (direct) direct = can_reach(cards[(size_t) n - 1].dev, cards[0].dev, cards[(size_t) n - 1].stream);
+    for (int c = 1; direct && c < n; ++c) direct = can_reach(cards[(size_t) c - 1].dev, cards[(size_t) c].dev);
+    if (direct) direct = can_reach(cards[(size_t) n - 1].dev, cards[0].dev);
     for (int j = 0; direct && j < kTaps; ++j) {
         if (m.has_drafter() && m.card_of(kTapLayers[j]) > 0) {
-            const int c = m.card_of(kTapLayers[j]);
-            direct = can_reach(cards[(size_t) c].dev, cards[0].dev, cards[(size_t) c].stream);
+            direct = can_reach(cards[(size_t) m.card_of(kTapLayers[j])].dev, cards[0].dev);
         }
     }
     const size_t bytes = direct ? flags : flags + (size_t) (n - 1) * (x + act) + x + (size_t) taps * x;
