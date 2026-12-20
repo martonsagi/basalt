@@ -199,8 +199,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
     if (bf_ready) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
-        // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
-        constexpr int64_t kWindowScoreBytes = 24ll << 20;
+        // a window's scores stay in the L2 between the scorer and the select (~25% of L2: 24 MiB on 5090, 8 MiB on 5060 Ti)
+        static const int64_t kWindowScoreBytes = [] {
+            int dev = 0, l2 = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            return l2 > 0 ? std::min<int64_t>(24ll << 20, std::max<int64_t>(4ll << 20, (int64_t) l2 / 4)) : (24ll << 20);
+        }();
         const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
         if (rows > m.sel_batch) {
             sel_win = std::min<int64_t>(rows, 4096);
