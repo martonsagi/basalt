@@ -170,7 +170,8 @@ public:
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
     bool copy_drafts() const override { return true; }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
+    bool sequential_drafter() const override { return m_.mtp(); }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
