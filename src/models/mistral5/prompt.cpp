@@ -918,7 +918,9 @@ void PromptPath::combine(int l, const float* ex_rows, const float* rw, int rows,
 }
 
 bool PromptPath::peer_overlap() const {
-    return peer_ && peer_->overlap_active() && w_ && w_->latn != w_->upd;
+    return peer_ && peer_->overlap_active() && w_ && w_->latn != w_->upd &&
+           static_cast<const void*>(route_act_) != static_cast<const void*>(act_) &&
+           static_cast<const void*>(route_act_) != static_cast<const void*>(out_act_);
 }
 
 bool PromptPath::peer_has_layer(int l) const {
