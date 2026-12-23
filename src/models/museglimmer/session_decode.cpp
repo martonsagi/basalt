@@ -272,8 +272,9 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 // the KV format and the weights' placement (a community row reads both): every weight on the card
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) + " host_weight_bytes=0 host_embedding_bytes=0 " +
-           program::spill_words({});
+    const char* draws = !m_.supports_shared_draws() ? "" : m_.shared_draws() ? "shared_draws=on " : "shared_draws=off ";
+    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+           " host_weight_bytes=0 host_embedding_bytes=0 " + draws + program::spill_words({});
 }
 
 // The weights as the server's map: each layer's projection bytes, all on the one card.

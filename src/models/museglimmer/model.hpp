@@ -133,6 +133,10 @@ public:
     bool tensor_p2p() const { return tensor_p2p_; }
     bool peer_embedding() const { return peer_embedding_; }
     bool tensor() const { return tensor_; }
+    bool supports_shared_draws() const {
+        return tensor_ && has_drafter() && flags_.spec == kRows && !pack_.has_stq && !pack_.mx8;
+    }
+    bool shared_draws() const { return flags_.shared_draws && supports_shared_draws(); }
     bool multi_card() const { return cut_.split() || tensor_; }
     int cards() const { return tensor_ ? kTensorCards : cut_.cards(); }
     int card_of(int l) const { return cut_.card_of(l); }

@@ -1,8 +1,3 @@
-
-#include <stdint.h>
-struct BenchCue { uint64_t seed,counter; int mode; };
-extern thread_local BenchCue benchcue;
-extern thread_local int64_t benchpos;
 // src/models/museglimmer/session_forward.cpp - a Muse Glimmer session's forward: a call's staging, the window's graph, the
 // layers' body and the draw.
 #include "models/museglimmer/session_internal.hpp"
@@ -265,8 +260,10 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         }
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
     }
+    sp.shared_draws = m_.shared_draws() && sp.top_k == 64 && !sp.greedy && sp.temperature > 0.f &&
+                      !sp.row_seeds && !sp.row_counters && sp.n_drawn == 0;
     sampling_ = sp;
-    benchpos = r.pos+t0;
+    draw_origin_ = r.pos + t0;
     sp.row_offsets = offsets;
     bk::sample_tokens(head_logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {

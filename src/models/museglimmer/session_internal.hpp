@@ -335,6 +335,7 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     bk::SamplerParams sampling_;
+    int64_t draw_origin_ = -1;   // position of the row sampled at sampling_.counter
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };

@@ -106,6 +106,9 @@ def engine_words(key: str, value) -> list[str]:
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
+    # A bare false would omit the flag and silently enable the default sampler again.
+    if name == "shared-draws" and value not in flag_table.facts(ENGINE_FLAGS[name])["choices"]:
+        raise ValueError(f'engine.{key}: expected "on" or "off"')
     if isinstance(value, bool):
         return [flag] if value else []
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):

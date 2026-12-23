@@ -111,6 +111,35 @@ static int compact_parity() {
 
 void selftest_b(int& bad) {
     bad += compact_parity();
+    // Equal logits at equal depths must draw the same token even on different branches.
+    // Check both seeded modes across a 32-bit counter rollover and the unaffected, smaller lists.
+    {
+        constexpr int nv = 202048, rows = 8;
+        std::mt19937 rng(1701);
+        std::normal_distribution<float> normal;
+        std::vector<float> l(nv);
+        for (float& x : l) x = normal(rng);
+        std::vector<float> logits;
+        for (int i = 0; i < rows; ++i) logits.insert(logits.end(), l.begin(), l.end());
+        const int offsets[rows] = {0, 1, 1, 2, 2, 2, 3, 4};
+        int* depth = nullptr;
+        check(cudaMalloc(&depth, sizeof(offsets)), "malloc depths");
+        check(cudaMemcpy(depth, offsets, sizeof(offsets), cudaMemcpyHostToDevice), "copy depths");
+        basalt::kernels::SamplerParams p;
+        p.seed = 123456789123ull;
+        p.counter = (1ull << 32) - 2;
+        p.row_offsets = depth;
+        for (int k : {32, 64}) {
+            p.top_k = k;
+            for (bool shared : {false, true}) {
+                p.shared_draws = shared;
+                std::vector<int> want;
+                for (int offset : offsets) want.push_back(sampled_reference(l, {}, p, offset));
+                bad += run(shared ? "shared draws by depth" : "original draws by depth", logits, rows, p, want);
+            }
+        }
+        cudaFree(depth);
+    }
     const int NV = 512, NT = 4;
 
     // ---- fixture 13: HISTORY IDS OUTSIDE THE VOCABULARY ARE IGNORED.  The bitmap is sized for n_vocab bits; an id >=

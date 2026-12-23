@@ -109,7 +109,15 @@ function cfgKeyAt(text, caret) {
   const at = stack.join(" "), block = at === "{ {server" ? "server" : at === "{ {engine" ? "engine" : /^\{ \[models \{/.test(at) && stack.length === 3 ? "entry" : "";
   return block ? { block, word: m[1] } : null;
 }
-if (typeof module !== "undefined") module.exports = { CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt };
+// Only offer the switch when a loaded engine reports that it supports this mode.
+// The config editor also accepts reserved block names and positional targets. Never send those as aliases.
+function cfgDrawChange(state) {
+  const { model, shared_draws: mode } = state?.engine || {};
+  if (!model || !["on", "off"].includes(mode) || /^(engine|server|new|models\[\d+\])$/.test(model.trim())) return null;
+  if (!state.models?.some(m => m.id === model && m.status.value === "loaded")) return null;
+  return { target: model, changes: { "shared-draws": mode === "on" ? "off" : "on" } };
+}
+if (typeof module !== "undefined") module.exports = { cfgDrawChange, CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt };
 
 const BTConfig = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p), $ = s => pane.querySelector(s);
@@ -284,7 +292,20 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   }
   const row = n => { let k = 0; return rows.findIndex(r => r[0] !== "-" && ++k === n); };       // where line n of the draft is drawn
   const pick = side => { picks.push(side); merge(); };
-  const ACTIONS = { save, close: () => close(), mine: () => pick("mine"), theirs: () => pick("file"), go: b => jump(+b.dataset.n) };
+  // Preview the preset edit through the normal config checker. Only Save writes it.
+  async function draws(b) {
+    const change = cfgDrawChange(BTBar.snapshot());
+    if (!change || change.target !== b.dataset.model || change.changes["shared-draws"] !== b.dataset.next ||
+        !editing() || dirty() || file.restart) return draw();
+    busy = true; draw();
+    try {
+      const got = await post("check", change);
+      if (got.revision !== file.revision) return await read(true);
+      keep(draft, place()); draft = got.text; say(""); later();
+    } catch (e) { say(e.message, true); }
+    finally { busy = false; draw(); reveal(".cl.ad"); }
+  }
+  const ACTIONS = { save, draws, close: () => close(), mine: () => pick("mine"), theirs: () => pick("file"), go: b => jump(+b.dataset.n) };
 
   /* ---- the names of the keys, while one is typed ---- */
   let names = [], chosen = 0;
@@ -408,7 +429,13 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     const x = `<button type="button" class="ceb" data-a="close" title="${label}" aria-label="${label}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`;
     pane.classList.toggle("none", none); pane.setAttribute("aria-label", t("cfg.title"));
     if (none) { put($(".ceh"), `<p class="cew">${cfgEsc(file ? t("cfg.noFile") : note)}</p>${x}`); return; }
-    put($(".ceh"), `<span class="cef" title="${cfgEsc(file.file)}">${cfgEsc(file.file.split(/[/\\]/).pop())}</span>${x}`);
+    const state = BTBar.snapshot(), change = cfgDrawChange(state);
+    const next = change && change.changes["shared-draws"], target = change && cfgEsc(change.target);
+    const active = change ? `shared-draws = ${state.engine.shared_draws}` : "";
+    const toggle = !change ? "" : editing() && !dirty() && !file.restart
+      ? `<button type="button" class="btn sm" data-a="draws" data-model="${target}" data-next="${next}" title="${target}">${active} → ${next}</button>`
+      : `<code title="${target}">${active}</code>`;
+    put($(".ceh"), `<span class="cef" title="${cfgEsc(file.file)}">${cfgEsc(file.file.split(/[/\\]/).pop())}</span>${toggle}${x}`);
     const st = status(), more = st && st[2] !== undefined ? check.problems.length - 1 : 0, line = st && st[2] ? `<b>${cfgEsc(t("cfg.line", { n: st[2] }))}</b> ` : "";
     const words = st && `<svg class="chx ${st[0]}" viewBox="0 0 10 11" aria-hidden="true"><path d="M5 .3l4.5 2.6v5.2L5 10.7.5 8.1V2.9z"/></svg><span class="cwd" title="${cfgEsc(st[1])}">${line}<bdi>${cfgEsc(st[1])}</bdi></span>`
       + (more ? `<span class="cmo">${cfgEsc(t("cfg.more", { n: more }))}</span>` : "");

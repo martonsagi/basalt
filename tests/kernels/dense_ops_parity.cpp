@@ -788,14 +788,15 @@ int main() {
         // above, then random rows at several candidate counts, depths, node counts and depth scales, with missing
         // candidates and a missing anchor
         {
-            const auto same_tree = [&](int top, int depth, int nodes, const float* us, const float* cs, const int32_t* anc) {
+            const auto same_tree = [&](int top, int depth, int nodes, const float* us, const float* cs, const int32_t* anc,
+                                       basalt::kernels::TreeDraw draw = {}) {
                 float* dpairs = nullptr;
                 cudaMalloc(&dpairs, basalt::kernels::candidate_path_pair_floats(depth, top) * 4);
                 DraftTree t[2];
                 for (int f = 0; f < 2; ++f) {
                     cudaMemset(dtree, 0xff, sizeof(DraftTree));
                     basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, anc, depth, nodes,
-                                                    dtree, S, us, cs, f ? dpairs : nullptr);
+                                                    dtree, S, us, cs, f ? dpairs : nullptr, draw);
                     t[f] = down(dtree, 1)[0];
                 }
                 cudaFree(dpairs);
@@ -832,6 +833,8 @@ int main() {
                     std::vector<float> u(tree_depth), c(tree_depth);
                     for (int p = 0; p < tree_depth; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
                     float *du = up(u), *dc = up(c);
+                    bad += !same_tree(top, tree_depth, 16, du, dc, da, {123, (1ull << 32) - 4, 6, 0.4f, 1.4f});
+                    ++cases;
                     for (int depth : {1, 3, P, tree_depth})
                         for (int nodes : {2, 5, 16, 32})
                             for (int sc = 0; sc < 2; ++sc)

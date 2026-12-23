@@ -90,11 +90,11 @@ struct PhiloxRound {
     }
 };
 
-float host_philox_uniform(uint64_t seed, uint64_t counter) {
+float host_philox_uniform(uint64_t seed, uint64_t counter, uint32_t purpose = 0) {
     uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
     uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
     PhiloxRound r{c0, c1, c2, c3};
-    for (int i = 0; i < 10; ++i) r.step((uint32_t) i, 0u);
+    for (int i = 0; i < 10; ++i) r.step((uint32_t) i, purpose);
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
@@ -151,6 +151,17 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
     }
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
     auto scaled = [&](int i) { return sel_logit[(size_t) i] * inv_t; };   // one penalties stage, before
+    if (p.shared_draws && k == 64 && n_keep > 0) {
+        double best = -INFINITY;
+        int pick = sel_ids[0];
+        for (int i = 0; i < n_keep; ++i) {
+            const int id = sel_ids[(size_t) i];
+            const double u = host_philox_uniform(p.seed, p.counter + (uint64_t) row, 4u + (uint32_t) id);
+            const double x = scaled(i) - std::log(-std::log(std::max(u, 0x1p-25)));
+            if (x > best) { best = x; pick = id; }
+        }
+        return pick;
+    }
     float smx = scaled(0);
     for (int i = 1; i < n_keep; ++i) smx = std::fmax(smx, scaled(i));
     double sum = 0.0;

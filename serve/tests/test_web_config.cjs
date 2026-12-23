@@ -1,6 +1,16 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt } = require("../web/config.js");
+const { cfgDrawChange, CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt } = require("../web/config.js");
+
+const preset = (mode, value = "loaded", model = "Glimmer TP2") => ({
+  engine: { model, shared_draws: mode }, models: [{ id: model, status: { value } }]
+});
+assert.equal(cfgDrawChange(null), null);
+assert.equal(cfgDrawChange(preset(undefined)), null);
+assert.equal(cfgDrawChange(preset("on", "unloaded")), null);
+assert.equal(cfgDrawChange(preset("on", "loaded", "engine")), null);
+for (const [mode, next] of [["on", "off"], ["off", "on"]])
+  assert.deepEqual(cfgDrawChange(preset(mode)), { target: "Glimmer TP2", changes: { "shared-draws": next } });
 
 // every line keeps its letters: the field lies over them
 const plain = h => h.replace(/<[^>]+>/g, "").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'").replace(/&amp;/g, "&");

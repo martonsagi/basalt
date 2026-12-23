@@ -136,6 +136,8 @@
 "                       speculation (default: the pack's drafter decides: 8 with an MTP drafter;\n"
 "                       with a DSpark or DFly2 one, its block (6 or 8) or a wider window while\n"
 "                       --suffix-draft is on (8 or 16); 0 without a drafter or prompt lookup)\n"
+"  --shared-draws on|off  Muse Glimmer NVFP4 tensor mode with --spec 16 and --top-k 64: share\n"
+"                       draws with the draft tree (default on). Off restores the original seeded picks.\n"
 "  --drafter NAME       a pack with an MTP and a block drafter: dmtp (the MTP's first token plus a\n"
 "                       DFlash 2 block behind it, the default on one card or beside a peer when the pack has the section;\n"
 "                       not with a layer split), dflash2 (the plain block drafter, the default otherwise) or mtp\n"

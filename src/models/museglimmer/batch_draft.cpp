@@ -1,11 +1,3 @@
-
-#include <stdint.h>
-struct BenchCue { uint64_t seed,counter; int mode; };
-extern thread_local BenchCue benchcue;
-extern thread_local int64_t benchpos;
-#include <cstdlib>
-thread_local BenchCue benchcue{};
-thread_local int64_t benchpos=-1;
 // src/models/museglimmer/batch_draft.cpp - the DFlash 2 drafter for several sessions at once: their blocks side by side in
 // passes of as many blocks as the shared scratch's rows hold (the slots of a batch round), each block reading its own
 // session's rings. A block's rows come out as they would alone (every product and the attention are row-independent,
@@ -73,14 +65,6 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a)
         if (cudaStreamSynchronize(ss[act[a].slot]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
-    benchcue={};
-    if (tree) {
-      auto& sp=ss[0]->sampling_;
-      int64_t n=pos[0]-benchpos;
-      static const int mode=std::getenv("TEST_COUPLED") ? std::atoi(std::getenv("TEST_COUPLED")):0;
-      if(benchpos>=0 && n>0 && n<=kRows && !sp.greedy && sp.top_k==64 && !sp.row_seeds && !sp.row_counters)
-        benchcue={sp.seed,sp.counter+uint64_t(n),mode};
-    }
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
     // The layers need B rows per block, but the head and selector only need the chosen prefixes.
     // Keep them in the context projection's idle BF16 buffer across passes when they fit one window.
@@ -157,10 +141,17 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
             const auto select = [&](const float* lp, const float* sel, float* pairs, cudaStream_t st) {
-                if (tree)
+                if (tree) {
+                    // Advance by the accepted path, independent of how many branches were verified.
+                    const Session& slot = *ss[b.slot];
+                    const auto& sp = slot.sampling_;
+                    const int64_t used = pos[b.slot] - slot.draw_origin_;
+                    bk::TreeDraw draw;
+                    if (sp.shared_draws && slot.draw_origin_ >= 0 && used > 0 && used <= kRows)
+                        draw = {sp.seed, sp.counter + (uint64_t) used, 6, 0.4f, 1.4f};
                     bk::candidate_tree(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                       std::min(B, kTreeNodes), ds.tree, st, ds.tree_scale, ds.tree_scale + kTreeNodes, pairs);
-                else
+                                       std::min(B, kTreeNodes), ds.tree, st, ds.tree_scale, ds.tree_scale + kTreeNodes, pairs, draw);
+                } else
                     bk::candidate_path(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
                                        ds.ids, ds.conf, bk::CandidateDraw{}, st, nullptr, nullptr, pairs);
             };

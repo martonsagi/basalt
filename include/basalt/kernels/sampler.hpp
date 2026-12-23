@@ -71,6 +71,7 @@ struct SamplerParams {
     const uint64_t* row_seeds = nullptr;
     const uint64_t* row_counters = nullptr;
     bool greedy = false;
+    bool shared_draws = false;   // narrow top-64 pick by per-token Gumbel-max, also available to the draft tree
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     const uint32_t* allow_mask = nullptr;   // optional device bitmask [(n_vocab + 31) / 32]: bit (v & 31) of word (v >> 5) == 0 bans (-inf)
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
@@ -102,7 +103,7 @@ inline bool sampler_rows_batchable(const SamplerParams& p) {
            p.row_seeds == nullptr && p.row_counters == nullptr;
 }
 inline bool sampler_rows_share(const SamplerParams& a, const SamplerParams& b) {
-    return a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
+    return a.shared_draws == b.shared_draws && a.top_k == b.top_k && a.top_p == b.top_p && a.min_p == b.min_p && a.temperature == b.temperature &&
            a.min_keep == b.min_keep && a.tfs_z == b.tfs_z && a.typical_p == b.typical_p && a.top_a == b.top_a &&
            a.xtc_prob == b.xtc_prob && a.xtc_thresh == b.xtc_thresh && a.dyna_low == b.dyna_low && a.dyna_high == b.dyna_high &&
            a.dyna_exp == b.dyna_exp && a.smooth_factor == b.smooth_factor && a.smooth_curve == b.smooth_curve;

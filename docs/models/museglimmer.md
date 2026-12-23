@@ -151,6 +151,18 @@ within the KV pages a regular 16-row block would need. When a whole series windo
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. A greedy copy is that wide from
 its start; a sampled one, or one under a grammar, keeps the regular window until a whole window came out as proposed.
 
+### Replaying a seed
+
+With NVFP4 in tensor mode and `--spec 16`, sampled requests at `top_k=64` use shared draws by default.
+The target applies its usual filters and temperature, then adds a Gumbel draw per surviving token and picks
+the largest score. The draft tree uses the same random numbers for its first six depths to anticipate that
+pick. The target still decides each token. A seed can produce different text across the two modes.
+
+To replay an older seed, open **Config** with the preset loaded and click **shared-draws = on → off**.
+Review the model entry (`"shared-draws": "off"`), save and restart the server. You can also use `--shared-draws off` on the command line. The loaded preset reports `shared_draws`
+in `/v1/status`. Set `"on"` or remove the override to restore the default. Greedy requests, other top-k
+values, split mode and plain decoding use the original sampler throughout.
+
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and

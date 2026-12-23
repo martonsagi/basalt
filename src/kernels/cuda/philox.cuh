@@ -6,6 +6,7 @@
 // drawn draft, the keep test of a draft) take the other purposes, so no two of a request's draws share a number.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 
 namespace basalt::kernels {
@@ -15,6 +16,7 @@ enum PhiloxPurpose : uint32_t {
     kPhiloxDraft = 1,        // a drafter's drawn draft (counter: the draft's position)
     kPhiloxKeep = 2,         // the keep test of a drawn draft (counter: the row's draw index)
     kPhiloxXtc = 3,          // the xtc drop test (counter: the row's draw index)
+    kPhiloxToken = 4,        // first of the per-token streams, one for each vocabulary id
 };
 
 __device__ __forceinline__ void philox4x32_round(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3, uint32_t k0,
@@ -39,6 +41,13 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter,
     }
     // 24 bits of mantissa, so the value is uniform in [0,1) with no rounding to 1.0
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+}
+
+// Shared by the draft tree and the final pick. A token at a given depth gets the same noise on
+// every branch, independent of the order or number of candidates. Map a zero draw to half a bin.
+__device__ __forceinline__ float token_gumbel(uint64_t seed, uint64_t counter, int id) {
+    const float u = philox_uniform(seed, counter, kPhiloxToken + (uint32_t) id);
+    return -logf(-logf(fmaxf(u, 0x1p-25f)));
 }
 
 }  // namespace basalt::kernels

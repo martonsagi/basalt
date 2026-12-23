@@ -1,4 +1,3 @@
-// Test-only, uses local sampler_tail.cuh
 // src/kernels/cuda/sampler.cu - the sampler chain, in llama.cpp's order.
 //
 //     penalties -> top_k -> top_a -> tfs -> typical -> top_p -> min_p -> xtc -> temperature -> pick

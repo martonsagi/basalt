@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))   # the real tokenizer
@@ -665,6 +666,14 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
+
+    def test_shared_draws_reports_the_loaded_mode(self):
+        self.assertNotIn("shared_draws", self.svc.v1_status())
+        for mode in ("on", "off"):
+            with mock.patch.object(self.engine, "info", {"shared_draws": mode}, create=True):
+                self.assertEqual(self.svc.v1_status()["shared_draws"], mode)
+                with mock.patch.object(self.svc, "loaded", return_value=False):
+                    self.assertNotIn("shared_draws", self.svc.v1_status())
 
     def test_v1_status_needs_no_history(self):
         from serve.util.telemetry import Telemetry

@@ -13,12 +13,6 @@
 #include <cstdint>
 
 namespace basalt::kernels {
-
-__device__ __forceinline__ float bench_gumbel(uint64_t seed,uint64_t pos,int id){
- float u=philox_uniform(seed,pos,4u+(unsigned)id);
- return -logf(-logf(fmaxf(u,0x1p-25f)));
-}
-
 namespace {
 
 // ---- the sampled list, in selection order ----
@@ -302,19 +296,21 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
     n_keep = tail_xtc(sel_logit, sel_ids, n_keep, p, t, ex);
     if (p.top_ids != nullptr)
         for (int i = lane; i < p.n_top; i += 32) p.top_ids[(size_t) t * p.n_top + i] = i < n_keep ? sel_ids[i] : -1;
-
-    if (k==64 && n_keep>0 && !kProb && !qprob && p.n_drawn==0) {
-        float hi=-INFINITY;int index=0;
-        for(int i=lane;i<n_keep;i+=32){
-           float x=sel_logit[i]+bench_gumbel(p.seed,row_counter(p,t),sel_ids[i]);
-           if(x>hi){hi=x;index=i;}
+    // Gumbel-max samples the same softmax after all filters. Only the noise is shared with the
+    // drafter. Its scores and candidate set never enter the target pick.
+    if (p.shared_draws && k == 64 && n_keep > 0 && !kProb && !qprob && p.n_drawn == 0) {
+        float best = -INFINITY;
+        int idx = 0;
+        for (int i = lane; i < n_keep; i += 32) {
+            const float x = sel_logit[i] + token_gumbel(p.seed, row_counter(p, t), sel_ids[i]);
+            if (x > best) { best = x; idx = i; }
         }
-        for(int delta=16;delta;delta>>=1){
-           float val=__shfl_xor_sync(kFullMask,hi,delta);
-           int j=__shfl_xor_sync(kFullMask,index,delta);
-           if(val>hi || (val==hi && j<index)){hi=val;index=j;}
+        for (int d = 16; d > 0; d >>= 1) {
+            const float x = __shfl_xor_sync(kFullMask, best, d);
+            const int j = __shfl_xor_sync(kFullMask, idx, d);
+            if (x > best || (x == best && j < idx)) { best = x; idx = j; }
         }
-        if(lane==0)out[t]=sel_ids[index];
+        if (lane == 0) out[t] = sel_ids[idx];
         return;
     }
     // one Philox draw over the transformed survivors

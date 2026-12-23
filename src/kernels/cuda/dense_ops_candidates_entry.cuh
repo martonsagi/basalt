@@ -29,7 +29,7 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
-                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale, BenchCue{});
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale, TreeDraw{});
         launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
                    conf, draw, u_scale, c_scale);
     } else {
@@ -60,7 +60,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
                                       DraftTree* __restrict__ out, const float* __restrict__ u_scale,
-                                      const float* __restrict__ c_scale) {
+                                      const float* __restrict__ c_scale, TreeDraw draw) {
     extern __shared__ float ph[];   // [rank]
     __shared__ float edge_s[64];
     __shared__ float best_score[32];
@@ -109,7 +109,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
             if (lane == 0) {
                 const float us = u_scale ? u_scale[p] : 1.0f;
                 const float cs = c_scale ? c_scale[p] : 1.0f;
-                edge_s[k] = cand >= 0 ? tree_edge(p, us, row[3 + 2 * k], cs, v) : -INFINITY;
+                edge_s[k] = cand >= 0 ? tree_edge(p, us, row[3 + 2 * k], cs, v, cand, draw) : -INFINITY;
             }
         }
         __syncthreads();
@@ -314,7 +314,7 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
 
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, DraftTree* out, void* stream,
-                    const float* u_scale, const float* c_scale, float* pairs) {
+                    const float* u_scale, const float* c_scale, float* pairs, TreeDraw draw) {
     if (n_nodes <= 0 || n_nodes > 32 || top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_tree: invalid n_nodes=%d top=%d rank=%d", n_nodes, top, rank);
         std::exit(1);
@@ -322,12 +322,12 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale, benchcue);
+                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale, draw);
         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
                    n_nodes, out, (const float*) pairs);
     } else {
         candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor,
-                                                                               max_depth, n_nodes, out, u_scale, c_scale);
+                                                                               max_depth, n_nodes, out, u_scale, c_scale, draw);
     }
     check("candidate_tree");
 }

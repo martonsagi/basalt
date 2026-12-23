@@ -805,13 +805,13 @@ class EveryOption(unittest.TestCase):
                 continue
             if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
                 continue
-            cli = [flag, "5"] if takes_value else [flag]
-            cfgv = 5 if takes_value else True
+            choices = flag_table.facts(flag_table.load()["engine"][flag[2:]]).get("choices")
+            cfgv = choices[0] if choices else 5 if takes_value else True
+            cli = [flag, str(cfgv)] if takes_value else [flag]
             _, _, _, cli_words = parse(cli)
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
-            self.assertEqual(cli_words[:1], [flag], flag)
-            self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
-            self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
+            self.assertEqual(cli_words, cli, flag)
+            self.assertEqual(file_words, cli, flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")
 
@@ -938,6 +938,14 @@ class Startup(unittest.TestCase):
         self.assertNotIn("script_filter=", ProcessEngine.sampling_keys({}))
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
+
+    def test_shared_draws_uses_explicit_modes(self):
+        from serve.config import engine_words
+        for mode in ("on", "off"):
+            self.assertEqual(engine_words("shared-draws", mode), ["--shared-draws", mode])
+        for bad in (False, True, 0, "disabled", ["off"]):
+            with self.assertRaisesRegex(ValueError, "shared-draws"):
+                engine_words("shared-draws", bad)
 
     def test_peer_reserve_mib_list_and_scalar(self):
         from serve.config import engine_words

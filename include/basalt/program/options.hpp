@@ -129,6 +129,7 @@ struct CommonOptions {
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
     int spec = model::flag_default::spec;
+    bool shared_draws = true;         ///< --shared-draws: share the target's per-token draws with the draft tree
     bool spec_given = false;           ///< --spec on the command line
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead
