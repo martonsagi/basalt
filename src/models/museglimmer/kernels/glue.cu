@@ -329,7 +329,8 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
     if (width % 64) throw std::invalid_argument("museglimmer embed_rows: a width not a multiple of 64");
     if (width > 2 * kEmbHeld * kThreads) throw std::invalid_argument("museglimmer embed_rows: a row wider than 8192");
     const size_t smem = (size_t) width * sizeof(float);
-    cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess)
+        check("embed_rows");
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
                    width, eps, norm, linear, out);
     check("embed_rows");

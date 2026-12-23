@@ -76,11 +76,17 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         !(w->sel_h = bf16_as_stored("dflash.selector.hidden.weight", d.rank, E, reads, file, err)))
         return false;
     w->peer_selector = peer_draft_selector(g, peer_embedding_);
-    if (w->peer_selector) load_dev_ = device_of(1);
-    if (!(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
-        !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
-        return false;
-    load_dev_ = device_;
+    {
+        struct ResetDev {
+            int& dev;
+            int prev;
+            ~ResetDev() { dev = prev; }
+        } reset{load_dev_, device_};
+        if (w->peer_selector) load_dev_ = device_of(1);
+        if (!(w->pred = bf16_as_stored("dflash.selector.pred", g.n_vocab, d.rank, reads, file, err)) ||
+            !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
+            return false;
+    }
     w->layers.assign((size_t) d.layers, DraftLayer{});
     std::vector<uint8_t> tmp, shard;
     for (int l = 0; l < d.layers; ++l) {

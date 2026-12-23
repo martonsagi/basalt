@@ -200,7 +200,7 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // Give newly admitted slots a bounded first turn before starting a long read or resuming a parked one.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
-    const bool grid_resume = resumed_partial && rt_.session().prefill_grid_yieldable();
+    const bool grid_resume = !first_turn_resumed && resumed_partial && rt_.session().prefill_grid_yieldable();
     const bool first_turn_between =
         at == read_from && (!resumed_partial || grid_resume) &&
         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),

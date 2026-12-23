@@ -252,15 +252,17 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (to_disk && !disk_wants) return true;
     const int64_t positions = (int64_t) live.size();
     size_t warm_credit = park_warm_credit(positions, active_slot());
-    if (conversations->peek_reuse(&session())) {
-        // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
-        shed_park_pool();
-        warm_credit = 0;
-    }
-    size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
+    const auto* reuse = conversations->peek_reuse(&session());
+    size_t cell_peak = session().cells_capture_bytes(positions, reuse);
     if (cell_peak == SIZE_MAX) {
         conversations->limit_reuse(0);
         cell_peak = session().cells_bytes(positions);
+        reuse = nullptr;
+    }
+    if (reuse) {
+        // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
+        shed_park_pool();
+        warm_credit = 0;
     }
     size_t estimate = session().running_bytes() + cell_peak +
                       live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);

@@ -32,7 +32,12 @@ class CellWorkers {
             if (stop_) return;
             last = epoch_;
             lock.unlock();
-            const bool ok = (*job_)(id, count_);
+            bool ok = false;
+            try {
+                ok = (*job_)(id, count_);
+            } catch (...) {
+                ok = false;
+            }
             lock.lock();
             ok_ &= ok;
             if (--remaining_ == 0) done_.notify_one();
@@ -71,10 +76,20 @@ public:
         ++epoch_;
         lock.unlock();
         ready_.notify_all();
-        const bool ok = job(0, count_);
-        lock.lock();
-        done_.wait(lock, [&] { return remaining_ == 0; });
-        job_ = nullptr;
+        bool ok = false;
+        {
+            // Always wait for helpers before clearing job_ so an exception cannot dangle it.
+            struct Finish {
+                CellWorkers& self;
+                std::unique_lock<std::mutex>& lock;
+                ~Finish() {
+                    if (!lock.owns_lock()) lock.lock();
+                    self.done_.wait(lock, [&] { return self.remaining_ == 0; });
+                    self.job_ = nullptr;
+                }
+            } finish{*this, lock};
+            ok = job(0, count_);
+        }
         return ok && ok_;
     }
 };

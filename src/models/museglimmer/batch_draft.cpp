@@ -165,8 +165,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                     const auto copy = [&](float* dst, const float* src, int width) {
                         return cudaMemcpyPeerAsync(dst, ts.devs[1], src, ts.devs[0], (size_t) depth * width * sizeof(float), ts.stream1);
                     };
-                    if (copy(lp1, d.lp, bk::kLogprobStride) != cudaSuccess || copy(sel1, sel, dg.rank) != cudaSuccess)
+                    if (copy(lp1, d.lp, bk::kLogprobStride) != cudaSuccess || copy(sel1, sel, dg.rank) != cudaSuccess) {
+                        cudaStreamSynchronize(ts.stream1);
                         return {model::Status::Error, "museglimmer: cannot send draft candidates to the peer"};
+                    }
                     select(lp1, sel1, pairs1, ts.stream1);
                     cudaEventRecord(h.done, ts.stream1);
                 }
