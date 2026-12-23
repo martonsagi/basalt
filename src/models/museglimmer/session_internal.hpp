@@ -208,6 +208,10 @@ public:
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     bool disk_identity_extra(std::string& out) const override;
+    bool reuses_restored_cells() const override;
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;

@@ -243,6 +243,41 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards) {
     for (size_t i = 0; same && i < cells.size(); ++i)
         same = again[i].k == cells[i].k && again[i].v == cells[i].v;
     check(same, "the parked cells save to the same bytes after a restore" + at_kv);
+    const bool reusable = cards == Cards::Tensor && name == "nvfp4";
+    check(s.reuses_restored_cells() == reusable, "only tensor NVFP4 retains restored cells" + at_kv);
+    if (reusable) {
+        const auto matches = [&] {
+            return again.size() == cells.size() && std::equal(cells.begin(), cells.end(), again.begin(),
+                [](const auto& a, const auto& b) { return a.k == b.k && a.v == b.v && a.cells == b.cells; });
+        };
+        core::ConversationKvReuse reuse{std::move(again), at, at, {}};
+        size_t used = 0;
+        need(s.save_reusing_cells(again, at, reuse, &used), "retain every position");
+        check(used == s.cells_bytes(at) && matches(), "all restored bytes retained");
+        // Poison the rewritten suffix, including an odd partial slab.
+        reuse.kv = std::move(again);
+        reuse.unchanged_tokens = at - 2051;
+        for (auto& k : reuse.kv)
+            for (auto* buf : {&k.k, &k.v}) {
+                buf->resize((size_t) reuse.unchanged_tokens * cell);
+                buf->resize((size_t) at * cell, 0xff);
+            }
+        need(s.save_reusing_cells(again, at, reuse, &used), "rewrite suffix");
+        check(used == s.cells_bytes(at - 2051) && matches(), "only the unchanged prefix retained");
+        reuse.kv = std::move(again);
+        need(s.save_reusing_cells(again, at - 3000, reuse, &used), "shrink snapshot");
+        check(used == s.cells_bytes(at - 3000), "retained bytes limited to the shorter image");
+        reuse = {std::move(again), at - 3000, at - 3000, {}};
+        const size_t peak = s.cells_capture_bytes(at, &reuse);
+        need(s.save_reusing_cells(again, at, reuse, &used), "grow snapshot");
+        check(peak != SIZE_MAX && peak >= s.cells_bytes(at) && used == s.cells_bytes(at - 3000) && matches(),
+              "append after a shorter capture preserves every cell");
+        reuse = {std::move(again), at, at, {}};
+        reuse.kv.front().head_dim++;
+        check(s.cells_capture_bytes(at, &reuse) == SIZE_MAX, "reject incompatible buffer before admission");
+        need(s.save_reusing_cells(again, at, reuse, &used), "fresh capture on metadata mismatch");
+        check(!used && matches(), "incompatible layout falls back to fresh cells");
+    }
     check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
     // within 12 positions of the context end: fewer than a drafter block remain

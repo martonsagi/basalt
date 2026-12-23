@@ -113,6 +113,11 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path. A conversation on disk belongs to the cards that saved it: under another `--gpu-mode`
 or another cut of the layers its rings would lie in another order, so it is not used there and the prompt is read again.
 
+With two cards in tensor mode, NVFP4 global cells move in batches of up to 2,048 positions. Both cards can transfer
+while up to four CPU threads convert the previous batch. The model shares up to 16.25 MiB of pinned staging memory
+across slots. When the conversation cache supplies a restored image for the same session, a new capture can keep its
+unchanged prefix and copy only the suffix. Idle parking still uses the shared timer and a full capture.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A

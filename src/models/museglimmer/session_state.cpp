@@ -1,8 +1,8 @@
-#include <optional>
 // src/models/museglimmer/session_state.cpp - a Muse Glimmer session's state out of the forward: the rings' checkpoints, the
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <optional>
 #include <type_traits>
 
 namespace basalt::models::museglimmer {
@@ -325,29 +325,71 @@ size_t Session::cells_bytes(int64_t positions) const {
     return n;
 }
 
-// A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+// The cache owns the image and bounds unchanged_tokens at the first rewrite.
+// Only accept a complete, physically restored image in this model's exact layout.
+bool Session::reuses_restored_cells() const {
+    return m_.tensor() && m_.kv_type() == KvType::N4 && g_.n_kv == 2 && g_.hd == kHeadDim;
+}
+
+size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {
+    if (positions < 0 || positions > m_.context()) return SIZE_MAX;
+    if (!reuse || !reuses_restored_cells()) return cells_bytes(positions);
+    const int64_t old = reuse->captured_tokens;
+    if (reuse->unchanged_tokens <= 0 || reuse->unchanged_tokens > old || old > m_.context() ||
+        !reuse->stages.empty() || reuse->kv.size() != (size_t) std::count(g_.swa.begin(), g_.swa.end(), false))
+        return SIZE_MAX;
+    const size_t run = (size_t) positions * cell_bytes();
+    size_t peak = reuse->kv.capacity() * sizeof(core::ConversationKv);
+    for (const auto& k : reuse->kv) {
+        if (k.format != cell_format() || k.page_size != 1 || k.cells != old || k.heads != g_.n_kv ||
+            k.head_dim != g_.hd || k.pooled_rows || k.idx_dim || k.held_from != -1 ||
+            k.k_scale.bytes() || k.v_scale.bytes() || k.pooled.bytes()) return SIZE_MAX;
+        for (const auto* buf : {&k.k, &k.v}) {
+            if (buf->size() != (size_t) old * cell_bytes()) return SIZE_MAX;
+            const size_t bytes = buf->allocation_peak(run, true);
+            if (bytes > SIZE_MAX - peak) return SIZE_MAX;
+            peak += bytes;
+        }
+    }
+    return peak;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    core::ConversationKvReuse empty;
+    return save_reusing_cells(kv, positions, empty, nullptr);
+}
+
+model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                         core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     cudaStreamSynchronize(stream_);
     if (!split_sync() || !tensor_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
+    const bool retained = reuses_restored_cells() && !reuse.kv.empty() && cells_capture_bytes(positions, &reuse) != SIZE_MAX;
+    const int64_t first = retained ? std::min(reuse.unchanged_tokens, positions) : 0;
     kv.clear();
+    if (retained) kv = std::move(reuse.kv);
+    else reuse = {};
     const size_t run = (size_t) positions * cell_bytes();
-    for (int l = 0; l < g_.n_layers; ++l) {
-        if (g_.swa[(size_t) l]) continue;
-        auto& k = kv.emplace_back();
+    kv.resize((size_t) std::count(g_.swa.begin(), g_.swa.end(), false));
+    for (auto& k : kv) {
         k.format = cell_format();
         k.page_size = 1;
         k.cells = positions;
         k.heads = g_.n_kv;
         k.head_dim = g_.hd;
-        k.k.resize_for_overwrite(run);
-        k.v.resize_for_overwrite(run);
+        k.k.resize_for_overwrite(run, nullptr, retained);
+        k.v.resize_for_overwrite(run, nullptr, retained);
     }
-    if (m_.tensor() && m_.kv_type() == KvType::N4) {
-        if (auto ok = transfer_cells(*sh_->tensor, g_, caches_, tensor_caches_, kv, 0, positions))
-            return *ok ? model::Result{} : model::Result{model::Status::Error, "museglimmer: saving tensor cells failed"};
+    if (reuses_restored_cells()) {
+        if (auto ok = transfer_cells(*sh_->tensor, g_, caches_, tensor_caches_, kv, first, positions)) {
+            if (!*ok) return {model::Status::Error, "museglimmer: saving tensor cells failed"};
+            if (reused_bytes) *reused_bytes = cells_bytes(first);
+            return {};
+        }
     }
+    // A layout or staging fallback overwrites every cell, even with retained buffers.
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
