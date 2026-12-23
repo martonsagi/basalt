@@ -29,6 +29,8 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split_run.hpp"
+#include "models/museglimmer/tensor.hpp"
+#include <array>
 
 #include <cuda_runtime.h>
 
@@ -69,15 +71,19 @@ struct Shared {
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
-    float* blog = nullptr;                                               // a batch's logits [R][V]
+    float* blog = nullptr;                                               // a batch's logits [R][V], also wide lone-slot head rows
+    float* blp = nullptr;                                                // shared logprob scratch for wide lone-slot windows (> kRows)
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int round_slots = 1;                                                 // active slots in the current round (round_begin)
+    uint64_t blog_gen = 0;                                               // bumped on every write to `blog` (guards stale wide reads)
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    std::unique_ptr<TensorShared> tensor;                                // [tensor] two-card exchange and rank 1 scratch (tensor.hpp)
     std::vector<void*> bufs;
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
@@ -121,14 +127,15 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
-    bool batch_captured() const override { return !m_.cut().split(); }
+    // a split submits its per-card graphs and optional head itself (split_window), tensor's windows launch direct
+    bool batch_captured() const override { return !m_.multi_card(); }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
     bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
+    bool batch_end(std::optional<cudaError_t> synced) override { return synced == cudaSuccess && cards_met(); }
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -152,6 +159,10 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    model::Result round_begin(int running) override {
+        sh_->round_slots = std::max(running, 1);
+        return {};
+    }
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
@@ -162,6 +173,7 @@ public:
     }
     int window_limit(int64_t pos) const override {
         if (max_lookup_window() <= kRows) return 0;
+        if (m_.sessions() > 1 && sh_->round_slots > 1) return kRows;
         // The next neural window already needs its pages. Check the same budget before that
         // reservation, when deciding whether a full lookup can replace the draft pass.
         const auto& kv = pooled_[0];
@@ -195,6 +207,7 @@ public:
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
+    bool disk_identity_extra(std::string& out) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
@@ -202,7 +215,7 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return m_.multi_card() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
@@ -233,7 +246,9 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    float* window_logits(int head) const { return m_.sessions() > 1 && head > kRows ? sh_->blog : logits_; }
+    bool head_valid() const { return head_logits_ != sh_->blog || head_gen_ == sh_->blog_gen; }
+    core::HeadRows head_rows() const { return {head_logits_, stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -245,14 +260,35 @@ private:
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
-    // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
+    // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths.
+    // `tree`: a tree window's rows (forward): every card's layers read the key tables, each card from its own copy
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
-    void split_card_body(int card, int rows, int64_t full_keys);
-    void split_main_body(int rows, int64_t full_keys);
+    bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    void split_card_body(int card, int rows, int64_t full_keys, bool tree = false);
+    void split_main_body(int rows, int64_t full_keys, bool tree = false);
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
+                      bool staged = false, int next = 0, bool next_taps = true, bool next_kv_only = false);
     bool split_sync() const;
+    // [tensor] tensor_forward.cpp: two-card tensor parallelism
+    bool tensor_init(std::string& err);
+    bool tensor_sync() const;
+    /// False once a card gave up waiting for the other one: read after a window's sync, whose rows are wrong then.
+    bool cards_met() const;
+    /// The window's sync, and whether its rows count.
+    bool settled();
+    KvSegs kv_segs_rank(int l, int rank) const;
+    // a card's part of a window: its rows in, layer after layer, and the main card's head
+    void tensor_begin(int rank, int rows);
+    void tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tree);
+    void tensor_head(int rows, int head, float* logits);
+    void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
+    uint64_t batch_kernels(int64_t full_keys) const;
+    bool tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    /// `drafted`, `kv_only`: as split_prompt takes them.
+    void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0, bool drafted = true,
+                       bool kv_only = false);
+    int tensor_read(const model::PrefillRequest& r, int t0);
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);
@@ -265,6 +301,7 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
+    std::vector<SegKv> tensor_caches_;       // [tensor] rank 1's [layer]
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
@@ -274,6 +311,8 @@ private:
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
+    float* head_logits_ = nullptr;
+    uint64_t head_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)

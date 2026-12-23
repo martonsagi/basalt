@@ -25,9 +25,16 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
-    const int B = dg.block, E = g_.n_embd;
+    const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
-    const bool tree = count == 1 && !m_.cut().split();
+    const bool tree = count == 1;
+    const bool both = m_.draft_head1().rows > 0;   // [tensor] the other card scores half of the vocabulary
+    // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
+    // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
+    // (DFlash, arXiv 2602.06036, table 8; 6 rows gave 8 rows' tokens here); the drafts change, never the output.
+    constexpr int kBlockStep = 2;
+    const int ask = tree ? dg.block - 1 : *std::max_element(n, n + count);
+    const int B = std::min(dg.block, (std::max(ask, 1) + kBlockStep) / kBlockStep * kBlockStep);
     struct Block {
         int slot, drafts, row;
     };
@@ -88,7 +95,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
-            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h};
+            DraftPeer peer;
+            if (w.layers[0].down1.w) {
+                TensorShared& ts = *sh.tensor;
+                peer = {ts.devs[1], ts.stream1, {ts.decode_link[0], ts.decode_link[1]}, ts.sh1->act, ts.sh1->act_h, ts.sh1->mlp, &ts.sh1->ws};
+            }
+            DraftOps ops{w, g_, d.act, d.xn, sh.ws, s, d.act_h, &peer};
             spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
             // the drafts' rows: normed, the model's head (its logits as the model draws from them), the selector's projection
             const float* rows = d.x + E;
@@ -104,7 +116,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
-            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            if (both) tensor_draft_head(packed, Rh, sh.hraw, s);
+            else product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -121,10 +134,14 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int row = b.row - base;
             const int depth = tree ? B - 1 : b.drafts;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            if (both)
+                bk::row_logprobs_from_parts(sh.tensor->head.parts + (size_t) row * bk::row_logprobs_chunks((int) V) * bk::logprob_part_floats(dg.top_k),
+                                            depth, (int) V, dg.top_k, d.lp, s);
+            else
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, m_.head().rows);
             if (tree) {
-                // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
+                // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
                                    std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);

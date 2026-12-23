@@ -22,16 +22,18 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
+        head_logits_ = window_logits(head);
+        head_gen_ = head_logits_ == sh_->blog ? sh_->blog_gen : 0;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (!p || !settled()) return {model::Status::Error, "museglimmer: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
-            core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+            core::device_copy(r.logits, head_logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "museglimmer: copying the logits failed"};
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && !settled()) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
 }
 
@@ -41,13 +43,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
 // leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
-// out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
-// the path.
+// out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
+// (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
+// window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
+// rows as in any window (split_main_body), so the tap sums, the logits and the draws stay on the main card. In tensor mode
+// both cards run the tree's rows over their own half of the cells, and each moves the kept path's cells of its half.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -77,8 +82,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
+    head_logits_ = logits_;
+    head_gen_ = 0;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    if (!p || !settled()) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
@@ -99,13 +106,35 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
-        tc.n = g_.n_layers;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-        }
         tc.w0 = r.pos;
-        tree_compact(tc, stream_);
+        // each card moves its own cells, on its own stream: the main card's on the session's, a split's later card's after
+        // its window's graph, and done before the call returns, so the later cards are idle between the windows as they are
+        // after a path window (kv_back, a prompt chunk and the next window count on it)
+        const auto compact = [&](const std::vector<SegKv>& caches, int l0, int l1, int n_kv, cudaStream_t st) {
+            tc.n = 0;
+            for (int l = l0; l < l1; ++l, ++tc.n) {
+                tc.c[tc.n] = caches[(size_t) l];
+                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), n_kv, g_.hd);
+            }
+            tree_compact(tc, st);
+        };
+        if (m_.tensor()) {
+            {
+                const core::OnDevice on(sh_->tensor->devs[1]);
+                compact(tensor_caches_, 0, g_.n_layers, g_.n_kv / 2, sh_->tensor->stream1);
+            }
+            compact(caches_, 0, g_.n_layers, g_.n_kv / 2, stream_);
+        } else {
+            for (int card = 0; card < m_.cut().cards(); ++card) {
+                const core::OnDevice on(m_.device_of(card));
+                compact(caches_, m_.cut().begin(card), m_.cut().end(card), g_.n_kv,
+                        card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+            }
+            if (m_.cut().split() && !split_sync()) {
+                res = {model::Status::Error, "museglimmer: a card's stream failed"};
+                return true;
+            }
+        }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
@@ -122,7 +151,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && !settled()) res = {model::Status::Error, "museglimmer: the window failed"};
     else res = {};
     return true;
 }
@@ -130,6 +159,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (stale_) {
         err = stale().message;
+        return false;
+    }
+    if (m_.sessions() > 1 && r.row_tokens && r.n_tokens > kRows) {
+        err = "batch segment exceeds per-session logit rows";
         return false;
     }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
@@ -151,8 +184,10 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
+    ++sh_->blog_gen;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
@@ -168,6 +203,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     head_rows_ = h;
+    head_logits_ = logits_;
+    head_gen_ = 0;
     if (h == 0) return;
     cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -215,7 +252,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+    if (row < 0 || row >= head_rows_ || !head_valid()) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
     if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
@@ -224,9 +261,11 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 }
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
-    if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
-    float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
+    if (row0 < 0 || n < 1 || row0 + n > head_rows_ || !head_valid())
+        return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
+    float* lp = m_.sessions() > 1 && n > kRows ? sh_->blp : lp_;
+    float* d_out = lp + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
+    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
     return {};
 }
@@ -255,8 +294,8 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 }
 
 model::Result Session::copy_logits(int row, float* out) {
-    if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (row < 0 || row >= head_rows_ || !head_valid()) return {model::Status::Error, "museglimmer: no logits for that row"};
+    if (core::device_copy(out, head_logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};
 }

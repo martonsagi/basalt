@@ -46,11 +46,13 @@ public:
         f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
+        f.text_never = {"</atemp", "</atemi", "</atemf"};   // </atemparameter> and the like: the closing tag without its colon
         f.trigger = "<atem:function_calls>";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
@@ -62,7 +64,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
     // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
     // the split fills the main card first: a later card is often the slower one
-    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 0, false, true}; }
+    program::GpuModes gpu_modes() const override { return {0, kSplitCards, 2, false, true}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }

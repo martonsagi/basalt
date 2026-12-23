@@ -108,7 +108,8 @@ group's scale is its largest magnitude divided by 6 rounded to E4M3, and each ch
 (0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
 quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
-quantized) and a tree window's kept path.
+quantized) and a tree window's kept path. A conversation on disk belongs to the cards that saved it: under another `--gpu-mode`
+or another cut of the layers its rings would lie in another order, so it is not used there and the prompt is read again.
 
 ## Slots
 
@@ -129,11 +130,12 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
+so greedy output is the target's token for token. On one card with the NVFP4 pack, or on two in tensor mode, a lone active request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass, including on
+`--max-running > 1` servers when no other slot is active (multi-slot rounds keep the 16-row per-slot window). These copies stay
 within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+another window, the engine skips the intervening DFlash pass. The target checks every proposal. A greedy copy is that wide from
+its start; a sampled one, or one under a grammar, keeps the regular window until a whole window came out as proposed.
 
 ## Images and video
 
@@ -155,6 +157,18 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
+The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis packs run on one card or
+with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
+each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
+and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card, but for half of the drafter's MLPs
+and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB); the image encoder runs on the
+main card. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
+both cards over the sharded W4A4 projections. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+values (`fp16`, `int8`, `fp8` and
+`nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
+projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query
+width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be multiples of 256; other shapes are refused.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
@@ -162,7 +176,10 @@ The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, i
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
+request's tools, or from a message that opens with `<atem`, so a tag cannot break off into `<|message|>` or lose its colon, a value's
+closing tag included, and a framing token cannot stand in a parameter's value. With tools offered every message names its recipient, as in training: the
+model may leave it out, and then tends to make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
@@ -237,4 +254,4 @@ Prompt read, tok/s (`-p`, one run):
 
 ## Not supported
 
-- `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
+- `--gpu-mode peer`: a dense model has no experts to lend; it runs split or tensor.
