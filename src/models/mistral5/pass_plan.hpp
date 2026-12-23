@@ -26,6 +26,13 @@ inline int pass_chunks(int rows, int chunk, int cap, int tail_rows, int window_r
     return chunks;
 }
 
+/// The rows of a read of `rows` rows at `pos` that go before its first full chunk so that every chunk ends on a multiple of `grid`
+/// (absolute positions) or at the read's end: 0 from a multiple, all of them when the read ends before the next one.
+inline int grid_lead(int64_t pos, int rows, int grid) {
+    const int64_t in = pos % grid;
+    return in == 0 ? 0 : (int) std::min<int64_t>(rows, grid - in);
+}
+
 /// The bytes above the floor to ask of the tier for a prompt that needs `need`, `avail` of them there now (`loan` of those the
 /// tier's loan, one block). The staging is one block too (`staging` bytes): when the free memory beside the loan, the `floor`
 /// included (the prompt leaves as much of the loan unused), cannot hold it, the loan has to hold it whole, however much the two
