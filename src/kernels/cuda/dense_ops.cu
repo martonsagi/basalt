@@ -1,3 +1,8 @@
+
+#include <stdint.h>
+struct BenchCue { uint64_t seed,counter; int mode; };
+extern thread_local BenchCue benchcue;
+extern thread_local int64_t benchpos;
 // src/kernels/cuda/dense_ops.cu - see include/basalt/kernels/dense_ops.hpp.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"

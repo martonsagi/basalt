@@ -29,7 +29,7 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
-                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale, BenchCue{});
         launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
                    conf, draw, u_scale, c_scale);
     } else {
@@ -322,7 +322,7 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<true>, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
-                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale);
+                   st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{}, u_scale, c_scale, benchcue);
         launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
                    n_nodes, out, (const float*) pairs);
     } else {
