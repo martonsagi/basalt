@@ -74,6 +74,7 @@ uint64_t draft_head_bytes1(const Geometry& g, int rows);
 /// The drafts' head on both cards (Session::tensor_draft_head): the block's rows go to card 1, each card runs its rows of the
 /// head and takes their chunks' best (kernels::row_logprob_parts), and card 0 merges them.
 struct DraftHead {
+    int64_t verify_rows0[2] = {};                        ///< card 0 rows for up to 8 and 16 verify tokens, zero for an unsplit head
     cudaStream_t out = nullptr;                          ///< card 0's: the rows leave beside its own product
     cudaEvent_t packed = nullptr, left = nullptr;        ///< card 0: the rows are ready; they are in page-locked memory
     cudaEvent_t taken = nullptr, done = nullptr;         ///< card 1: it has read them; its results are in page-locked memory

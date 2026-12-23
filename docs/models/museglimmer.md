@@ -174,10 +174,17 @@ with fp16 cells), or two 16 GB cards for the pack.
 The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis packs run on one card or
 with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
 each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
-and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card, but for half of the drafter's MLPs
-and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB); the image encoder runs on the
-main card. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
-both cards over the sharded W4A4 projections. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
+and the attention's output projection are whole on both cards. The main card keeps the full output head,
+final norm and image encoder. The peer holds half of the drafter's MLPs and part of the output head. With direct peer
+access it can also hold the embedding and draft selector. Decode exchanges use peer memory where available and mapped
+page-locked memory otherwise. Prompt chunks run on both cards over the sharded W4A4 projections.
+
+For verify windows of up to 16 rows, the peer can reuse its draft weights to score the end of the vocabulary.
+It receives the packed BF16 inputs and writes FP32 scores directly into the main card's output rows before softcapping.
+This requires direct peer access and a split that preserves the full head's accumulation order. Wider windows and
+other configurations use the full head on the main card.
+
+Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
 values (`fp16`, `int8`, `fp8` and
 `nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
 projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query

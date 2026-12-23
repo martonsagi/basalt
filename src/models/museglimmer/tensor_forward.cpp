@@ -19,6 +19,10 @@
 namespace basalt::models::museglimmer {
 namespace {
 
+void check_exchange(cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("the cards' exchange: ") + cudaGetErrorString(e));
+}
+
 constexpr size_t align128(size_t n) { return (n + 127) & ~(size_t) 127; }
 
 /// One card's inbox: the flags it waits on, then the partial sums and the embedded rows the other card sends it.
@@ -155,6 +159,29 @@ bool TensorShared::init_head(const MuseGlimmerModel& m, int rows, std::string& e
         dev(head.logits1, R * (size_t) r1 * 4), dev(head.parts1, R * (size_t) c1 * part);
     }
     const core::OnDevice on(devs[0]);
+    // A different split of K changes rounding. Use only a boundary where all three products sum K in one pass.
+    const auto whole = [&](int64_t n) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = g.n_embd;
+        c.m[0].rows = n;
+        size_t partial, tickets;
+        wg::workspace_need(c, partial, tickets);
+        return partial == 0;
+    };
+    const int64_t V = m.head().rows;
+    if (p2p && whole(V)) {
+        // At double the window width the peer writes twice as many scores per weight. Leave it a smaller suffix.
+        for (int i = 0; i < 2; ++i) {
+            const int64_t start = std::max(V - r1, V - V / (2 + i) / 128 * 128);
+            for (int64_t n = start; n < V; n += 128) {
+                if (whole(n) && whole(V - n)) {
+                    head.verify_rows0[i] = n;
+                    break;
+                }
+            }
+        }
+    }
     event(head.packed), event(head.left), event(head.merged);
     dev(head.parts, R * (size_t) nc * part);
     ok = ok && cudaStreamCreateWithFlags(&head.out, cudaStreamNonBlocking) == cudaSuccess &&
@@ -280,34 +307,31 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
 }
 
 void TensorShared::send(PromptLane& a, int r, int part, void* dst, const void* src, size_t at, size_t bytes) const {
-    const auto ck = [](cudaError_t e) {
-        if (e != cudaSuccess) throw std::runtime_error(std::string("the cards' exchange: ") + cudaGetErrorString(e));
-    };
     const core::OnDevice on(devs[r]);
     if (p2p) {
-        for (cudaEvent_t e : a.packed) ck(cudaStreamWaitEvent(a.copy[r], e, 0));
-        ck(cudaMemcpyPeerAsync(dst, devs[1 - r], src, devs[r], bytes, a.copy[r]));
-        ck(cudaEventRecord(a.sent[r][part], a.copy[r]));
+        for (cudaEvent_t e : a.packed) check_exchange(cudaStreamWaitEvent(a.copy[r], e, 0));
+        check_exchange(cudaMemcpyPeerAsync(dst, devs[1 - r], src, devs[r], bytes, a.copy[r]));
+        check_exchange(cudaEventRecord(a.sent[r][part], a.copy[r]));
         return;
     }
     const size_t piece = std::max(PromptLane::kPieceBytes, align128((bytes + PromptLane::kPieces - 1) / PromptLane::kPieces));
-    ck(cudaStreamWaitEvent(a.copy[r], a.sent[r][part], 0));   // the part before has been read out of the page-locked memory
-    ck(cudaStreamWaitEvent(a.copy[r], a.packed[r], 0));
+    check_exchange(cudaStreamWaitEvent(a.copy[r], a.sent[r][part], 0));   // the part before has been read out of the page-locked memory
+    check_exchange(cudaStreamWaitEvent(a.copy[r], a.packed[r], 0));
     const core::OnDevice other(devs[1 - r]);
-    ck(cudaStreamWaitEvent(a.recv[1 - r], a.packed[1 - r], 0));
+    check_exchange(cudaStreamWaitEvent(a.recv[1 - r], a.packed[1 - r], 0));
     uint8_t* const host = static_cast<uint8_t*>(a.stage[r]) + at;
     for (size_t b = 0, i = 0; b < bytes; b += piece, ++i) {
         const size_t n = std::min(piece, bytes - b);
         const cudaEvent_t left = a.left[r][part][b + n < bytes ? i : PromptLane::kPieces - 1];   // the last piece's: wait_left's
         {
             const core::OnDevice out(devs[r]);
-            ck(cudaMemcpyAsync(host + b, static_cast<const uint8_t*>(src) + b, n, cudaMemcpyDeviceToHost, a.copy[r]));
-            ck(cudaEventRecord(left, a.copy[r]));
+            check_exchange(cudaMemcpyAsync(host + b, static_cast<const uint8_t*>(src) + b, n, cudaMemcpyDeviceToHost, a.copy[r]));
+            check_exchange(cudaEventRecord(left, a.copy[r]));
         }
-        ck(cudaStreamWaitEvent(a.recv[1 - r], left, 0));
-        ck(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + b, host + b, n, cudaMemcpyHostToDevice, a.recv[1 - r]));
+        check_exchange(cudaStreamWaitEvent(a.recv[1 - r], left, 0));
+        check_exchange(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + b, host + b, n, cudaMemcpyHostToDevice, a.recv[1 - r]));
     }
-    ck(cudaEventRecord(a.sent[r][part], a.recv[1 - r]));
+    check_exchange(cudaEventRecord(a.sent[r][part], a.recv[1 - r]));
 }
 
 void TensorShared::wait_left(PromptLane& a, int r, int part) const {
@@ -443,13 +467,42 @@ void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tr
         if (kTapLayers[j] == l) drafter_tap(j, x.x, rows);
 }
 
-void Session::tensor_head(int rows, int head, float* logits) {
+void Session::tensor_head(int rows, int head, float* logits, bool loading) {
     if (head <= 0) return;
     Shared& x = *x_;
     const int E = g_.n_embd;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    TensorShared& ts = *sh_->tensor;
+    DraftHead& h = ts.head;
+    const int64_t r0 = h.verify_rows0[head > 8];
+    // The warm-up capture is local to one card. Wide windows would send more logits than the link can hide.
+    const bool split = !loading && r0 && head <= 16;
+    if (!split) {
+        product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    } else {
+        const Mat& h1 = m_.draft_head1();
+        const int64_t skip = r0 - (hm.rows - h1.rows);
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        check_exchange(cudaEventRecord(h.packed, stream_));
+        {
+            const core::OnDevice on(ts.devs[1]);
+            const bk::PdlScope plain(false);
+            check_exchange(cudaStreamWaitEvent(ts.stream1, h.packed, 0));
+            check_exchange(cudaMemcpyPeerAsync(ts.sh1->act, ts.devs[1], x.act, ts.devs[0], (size_t) head * E * 2, ts.stream1));
+            // Each finished tile writes its FP32 scores straight into the main card's raw rows.
+            c.m[0] = {h1.w + bk::nvfp4p::scale_offset(skip, E), hm.rows - r0, h1.scale, x.hraw + r0, hm.rows,
+                      h1.w + bk::nvfp4p::scale_offset(h1.rows, E) + skip * E / 16};
+            wg::gemm(c, ts.sh1->act, head, ts.sh1->ws, ts.stream1);
+            check_exchange(cudaEventRecord(h.done, ts.stream1));
+        }
+        c.m[0] = {hm.w, r0, hm.scale, x.hraw, hm.rows, hm.w + bk::nvfp4p::scale_offset(hm.rows, E)};
+        wg::gemm(c, x.act, head, x.ws, stream_);
+        check_exchange(cudaStreamWaitEvent(stream_, h.done, 0));
+    }
+    const bk::PdlScope pdl(true, split);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
@@ -544,7 +597,7 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
             run(r, true, [&](int) { tensor_begin(r, rows); });
             run(r, false, [&](int) {
                 for (int l = 0; l < g_.n_layers; ++l) tensor_layer(l, r, rows, full_keys, tree);
-                if (r == 0) tensor_head(rows, head, logits);
+                if (r == 0) tensor_head(rows, head, logits, true);
             });
             if (!load.end(st, err)) return false;
         }
@@ -552,7 +605,7 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
     for (int r = kTensorCards - 1; r >= 0; --r) run(r, true, [&](int) { tensor_begin(r, rows); });
     for (int l = 0; l < g_.n_layers; ++l)
         for (int r = kTensorCards - 1; r >= 0; --r) run(r, false, [&](int) { tensor_layer(l, r, rows, full_keys, tree); });
-    run(0, false, [&](int) { tensor_head(rows, head, logits); });
+    run(0, false, [&](int) { tensor_head(rows, head, logits, false); });
     return check(err);
 }
 

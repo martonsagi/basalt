@@ -71,7 +71,7 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
         read(pos, 16);
         for (int i = 0; i < 16; ++i) need(s.copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy block logits");
     }
-    for (int n : {17, 31, 32, 33, 48, 63, 64, 64}) {
+    for (int n : {1, 8, 9, 15, 17, 31, 32, 33, 48, 63, 64, 64}) {
         read(0, n);
         bool exact = true;
         for (int i = 0; i < n; ++i) {
