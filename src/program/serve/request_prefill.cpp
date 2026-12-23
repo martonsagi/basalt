@@ -116,7 +116,24 @@ Flow Request::read_prompt() {
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
         const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
         const int64_t from = std::max(at, pictures);
-        stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
+        const int64_t stride = prompt_checkpoint_rows();
+        constexpr size_t limit = basalt::program::conv_cache::kStrides;
+        if (stride > 0 && runtime_.slot_session(0).prefill_grid_yieldable()) {
+            // Reserve a checkpoint for a new question after the same document. Keep the
+            // oldest stop in range for edits farther back, and the two most recent ones.
+            const int64_t grid = runtime_.slot_session(0).prefill_window_rows();
+            if (grid > 0 && last - from >= stride && runtime_.req_imgs.empty() && runtime_.live_imgs.empty() &&
+                !runtime_.o.reproducible && !geni && req_score < 0 && !reply_drawn() && !req_bias_present) {
+                stride_at = stride_stops(from, last, root_at, stride, limit);
+                const int64_t tail = (last - 64) / grid * grid;
+                if (tail > from && tail > root_at && (stride_at.empty() || tail > stride_at.back())) {
+                    if (stride_at.size() == limit) stride_at.erase(stride_at.begin() + 1);
+                    stride_at.push_back(tail);
+                }
+            }
+        } else {
+            stride_at = stride_stops(from, last, root_at, stride, limit);
+        }
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());

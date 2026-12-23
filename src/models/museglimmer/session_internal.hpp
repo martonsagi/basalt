@@ -223,6 +223,10 @@ public:
     int prefill_window_rows() const override { return m_.tensor() || !m_.multi_card() ? kChunk : 0; }
     int prefill_alone_rows() const override { return m_.tensor() ? 16 * kChunk : prefill_window_rows(); }
     bool prefill_grid_yieldable() const override { return m_.tensor(); }
+    // Reuse a long text prompt up to a completed grid boundary when its ending changes.
+    int64_t prompt_checkpoint_rows() const override {
+        return m_.tensor() && m_.kv_type() == KvType::N4 && m_.sessions() > 1 ? 4 * kChunk : 0;
+    }
     int prefill_beside_rows() const override { return m_.tensor() ? kChunk + 1 : 1; }
     int64_t prefill_between_min_rows() const override { return m_.tensor() ? kChunk : 0; }
     // A long-context chunk takes longer to read, but the decoding slots still need just a short turn.
