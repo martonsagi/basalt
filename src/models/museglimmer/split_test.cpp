@@ -218,6 +218,15 @@ int main() {
             Geometry g = mp.geo;
             g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
             g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+            Geometry selector = g;
+            selector.draft.rank = 256;
+            check(peer_draft_selector(selector, true) && !peer_draft_selector(selector, false),
+                  "the selector needs a peer embedding and a sharded draft head");
+            selector.draft.rank = 1024;
+            check(!peer_draft_selector(selector, true), "oversized selector tables stay on the main card");
+            selector.n_vocab = 128;
+            selector.draft.rank = 256;
+            check(!peer_draft_selector(selector, true), "no selector on the peer without a peer head");
             const auto one = PromptPath::bytes(g, true);
             const auto main = PromptPath::bytes(g, true, false, 0, false, true);
             const auto peer = PromptPath::bytes(g, false, false, 0, false, true);

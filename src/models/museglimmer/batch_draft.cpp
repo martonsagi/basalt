@@ -140,14 +140,41 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             else
                 bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
+            const auto select = [&](const float* lp, const float* sel, float* pairs, cudaStream_t st) {
+                if (tree)
+                    bk::candidate_tree(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
+                                       std::min(B, kTreeNodes), ds.tree, st, ds.tree_scale, ds.tree_scale + kTreeNodes, pairs);
+                else
+                    bk::candidate_path(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
+                                       ds.ids, ds.conf, bk::CandidateDraw{}, st, nullptr, nullptr, pairs);
+            };
+            const float* sel = d.sel + (tree ? 0 : (size_t) row * dg.rank);
+            if (w.peer_selector) {
+                // The peer head has finished with its logits. Send it the shortlist and selector input once.
+                // Its kernels read the anchor and scales and write the small result through the verified link.
+                // Reuse the head events after both old waits are queued, before the next block reuses d.lp.
+                TensorShared& ts = *sh.tensor;
+                DraftHead& h = ts.head;
+                cudaEventRecord(h.packed, s);
+                {
+                    const core::OnDevice on(ts.devs[1]);
+                    cudaStreamWaitEvent(ts.stream1, h.packed, 0);
+                    float* lp1 = h.logits1;
+                    float* sel1 = lp1 + kRows * bk::kLogprobStride;
+                    float* pairs1 = sel1 + (size_t) kRows * dg.rank;
+                    const auto copy = [&](float* dst, const float* src, int width) {
+                        return cudaMemcpyPeerAsync(dst, ts.devs[1], src, ts.devs[0], (size_t) depth * width * sizeof(float), ts.stream1);
+                    };
+                    if (copy(lp1, d.lp, bk::kLogprobStride) != cudaSuccess || copy(sel1, sel, dg.rank) != cudaSuccess)
+                        return {model::Status::Error, "museglimmer: cannot send draft candidates to the peer"};
+                    select(lp1, sel1, pairs1, ts.stream1);
+                    cudaEventRecord(h.done, ts.stream1);
+                }
+                cudaStreamWaitEvent(s, h.done, 0);
+            } else select(d.lp, sel, d.pairs, s);
             if (tree) {
-                // draft_end offers the tree's nodes directly. Only a batch needs the separate path.
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
-                                   std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
             } else {
-                bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
-                                   ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }

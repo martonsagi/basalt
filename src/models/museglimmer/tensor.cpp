@@ -16,6 +16,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -49,6 +50,19 @@ int64_t draft_head_rows0(const Geometry& g) {
     const int nc = kernels::row_logprobs_chunks(g.n_vocab);
     if (g.draft.layers == 0 || nc < 8 || g.n_embd % 64 != 0) return 0;
     return (int64_t) ((nc + 1) / 2 + nc / 64) * kC;
+}
+
+bool peer_draft_selector(const Geometry& g, bool peer_embedding) {
+    if (!peer_embedding || !g.draft.layers) return false;
+    const int64_t r0 = draft_head_rows0(g);
+    if (r0 <= 0 || r0 >= g.vocab_rows()) return false;
+    // Keep the tables within the weight difference from the main card's full output head.
+    const uint64_t tables = 2 * core::cuda_malloc_bytes((uint64_t) g.n_vocab * g.draft.rank * sizeof(uint16_t));
+    if (tables > kernels::nvfp4p::bytes(r0, g.n_embd)) return false;
+    // init_head allocates at least kBatchRows on the peer. The selector reuses those logits after their reduction.
+    const size_t scratch = (size_t) kRows * (kernels::kLogprobStride + (size_t) g.draft.rank) +
+                           kernels::candidate_path_pair_floats(kRows, g.draft.top_k);
+    return scratch <= (size_t) kBatchRows * (g.vocab_rows() - r0);
 }
 
 bool draft_mlp_shared(const Geometry& g) {
@@ -338,6 +352,7 @@ std::string MuseGlimmerModel::tensor_report(int card) const {
     const int n = pack_.geo.n_layers;
     std::string s = "layers 0-" + std::to_string(n - 1) + " (tensor shard " + std::to_string(card) + "/2)";
     if (card == (peer_embedding_ ? 1 : 0)) s += ", embedding";
+    if (card == 1 && has_drafter() && peer_draft_selector(pack_.geo, peer_embedding_)) s += ", draft selector";
     if (card == 0) s += ", head" + std::string(vis_.staged() ? ", image encoder's room" : "");
     return s;
 }
@@ -377,7 +392,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
                       cudaDeviceCanAccessPeer(&back, d1, d0) == cudaSuccess && fwd && back;
     if (!peer) (void) cudaGetLastError();
     const bool remote = peer_token_table(peer, ask.cards[0].free, ask.cards[1].free);
-    uint64_t embedding_w = 0;
+    const bool selector = drafter && peer_draft_selector(g, remote);
+    uint64_t embedding_w = 0, selector_w = 0;
     uint64_t sharded_layer_w = 0, replicated_norm_w = 0, main_only_w = 0, draft1_w = 0;
     for (const auto& [name, t] : pack.tensors) {
         if (remote && (name == "token_embd.weight" || name == "token_embd.scale")) {
@@ -385,6 +401,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
             continue;
         }
         if (name.starts_with("dflash.")) {
+            if (selector && (name == "dflash.selector.pred" || name == "dflash.selector.succ"))
+                selector_w += core::cuda_malloc_bytes(t.bytes);
             if (name.find(".ffn_gate.") != std::string::npos || name.find(".ffn_up.") != std::string::npos || name.find(".ffn_down.") != std::string::npos)
                 draft1_w += core::cuda_malloc_bytes(t.bytes / 2);
             continue;
@@ -401,6 +419,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         }
     }
     if (!drafter || !draft_mlp_shared(g)) draft1_w = 0;
+    draft1_w += selector_w;
     if (drafter) main_only_w += drafter_card_bytes(pack) - draft1_w;
     const int64_t head0 = drafter ? draft_head_rows0(g) : 0;
     const uint64_t head1_w = head0 > 0 ? core::cuda_malloc_bytes(kernels::nvfp4p::bytes(g.vocab_rows() - head0, g.n_embd)) : 0;

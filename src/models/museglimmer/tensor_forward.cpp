@@ -613,8 +613,9 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
         }
         if (ends) break;
         cross(true, 0, 0, a.path[0]->outbox_bytes(true, n));
+        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_project(l, r, n, true, st); });
         ts.arrive(a, 0);
-        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_sum(l, r, n, st); });
+        each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_project(l, r, n, false, st); });
         for (int r0 = 0, i = 0; r0 < n; r0 += part, ++i) {   // a part crosses while the next one computes
             const int m = std::min(part, n - r0);
             each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_mlp(l, r, r0, m, st); });

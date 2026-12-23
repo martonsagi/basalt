@@ -458,17 +458,16 @@ void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st) 
     bk::tp_i8_pack_rows(y, outbox(false) + (size_t) r0 * bk::tp_i8_row_bytes(E), rows, E, st);
 }
 
-void PromptPath::tensor_attn_sum(int l, int rank, int rows, cudaStream_t st) {
+// Each half is scaled and rounded to FP32 before fp4d::product adds it. With two terms
+// the sum is identical in either order. The local half can run while its input crosses.
+void PromptPath::tensor_attn_project(int l, int rank, int rows, bool local, cudaStream_t st) {
     const Geometry& g = m_->geo();
     const LayerWeights& w = m_->layer(l, rank);
     const int E = g.n_embd;
-    for (int h = 0; h < 2; ++h) {   // card 0's heads first on both cards, so both hold the same rows
-        const Mat& o = w.o_half[h];
-        const uint8_t* const in = h == rank ? outbox(true) : inbox(true);
-        fp4d::product(o.w, o.scale, E, o.K, in, reinterpret_cast<const float*>(in + fp4d::act_bytes(rows, o.K)), rows, tmp_, E, h == 1,
-                      st);
-    }
-    add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+    const Mat& o = w.o_half[local ? rank : 1 - rank];
+    const uint8_t* const in = local ? outbox(true) : inbox(true);
+    fp4d::product(o.w, o.scale, E, o.K, in, reinterpret_cast<const float*>(in + fp4d::act_bytes(rows, o.K)), rows, tmp_, E, !local, st);
+    if (!local) add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
 }
 
 void PromptPath::tensor_mlp_sum(int l, int rank, int r0, int rows, cudaStream_t st) {

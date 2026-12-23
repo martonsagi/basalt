@@ -63,6 +63,8 @@ struct PromptLane {
 /// The head's first rows, card 0's when both cards score the drafts (0: the geometry has no drafter or too small a head for
 /// two): whole chunks of row_logprobs, somewhat more than half, for the other card's rows cross both ways.
 int64_t draft_head_rows0(const Geometry& g);
+/// The selector runs on the peer only when its two tables and per-block scratch fit.
+bool peer_draft_selector(const Geometry& g, bool peer_embedding);
 /// Whether the cards run half of each of the drafter's MLPs (its width divides on tile boundaries).
 bool draft_mlp_shared(const Geometry& g);
 /// Card 1's device bytes for its share of the drafts' head beside its rows: a pass's logits and their chunks' results.

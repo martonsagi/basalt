@@ -47,6 +47,7 @@ struct DraftWeights {
     const float *hidden_norm = nullptr, *norm = nullptr;
     const uint16_t* sel_h = nullptr;                      ///< BF16 [rank][E]
     const uint16_t *pred = nullptr, *succ = nullptr;      ///< BF16 [vocab][rank]
+    bool peer_selector = false;                          ///< pred and succ live on rank 1 with the selection work
     std::vector<DraftLayer> layers;
     uint64_t bytes = 0;
 };
