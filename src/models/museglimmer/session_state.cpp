@@ -1,3 +1,4 @@
+#include <optional>
 // src/models/museglimmer/session_state.cpp - a Muse Glimmer session's state out of the forward: the rings' checkpoints, the
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
@@ -5,6 +6,53 @@
 #include <type_traits>
 
 namespace basalt::models::museglimmer {
+
+CellStaging::~CellStaging() { release(); }
+
+bool CellStaging::drain() const {
+    bool ok = true;
+    for (int r = 0; r < 2; ++r) {
+        const core::OnDevice on(device[r]);
+        if (stream[r] && cudaStreamSynchronize(stream[r]) != cudaSuccess) ok = false;
+    }
+    return ok;
+}
+
+void CellStaging::release() {
+    if (!slab) return;
+    drain();
+    for (int r = 0; r < 2; ++r) {
+        const core::OnDevice on(device[r]);
+        for (auto& ev : ready[r]) {
+            if (ev) cudaEventDestroy(ev);
+            ev = nullptr;
+        }
+        if (stream[r]) cudaStreamDestroy(stream[r]);
+        stream[r] = nullptr;
+    }
+    cudaFreeHost(slab);
+    slab = nullptr;
+}
+
+bool CellStaging::init(const int* devices) {
+    if (slab) return true;
+    std::copy_n(devices, 2, device);
+    if (cudaHostAlloc(reinterpret_cast<void**>(&slab), 4 * kBytes, cudaHostAllocPortable) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    for (int r = 0; r < 2; ++r) {
+        const core::OnDevice on(device[r]);
+        if (cudaStreamCreateWithFlags(&stream[r], cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ready[r][0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ready[r][1], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            release();
+            return false;
+        }
+    }
+    return true;
+}
 
 namespace {
 
@@ -97,6 +145,93 @@ bool convert_cells(Buffer& buf, size_t first, size_t rows, size_t row, uint8_t* 
         }
         return true;
     });
+}
+
+// The tensor pool lays all global K/V planes side by side for each position.
+// Copy that run once per card. Transpose it on the host into the existing
+// layer-major snapshot, overlapping conversion with the other slab's transfer.
+// nullopt means the regular per-plane copy can run. Never retry a failed DMA.
+template <class Image>
+std::optional<bool> transfer_cells(TensorShared& t, const Geometry& g, const std::vector<SegKv>& main,
+                                   const std::vector<SegKv>& peer, Image& image, size_t first, size_t end) {
+    constexpr bool save = !std::is_const_v<Image>;
+    constexpr size_t half = 80, row = 144;
+    if (first == end) return true;
+    if (g.n_kv != 2 || g.hd != kHeadDim || image.empty() || (first == 0 && end < 1024)) return {};
+    const size_t stride = image.size() * 2 * half;
+    const size_t batch = std::min<size_t>(kChunk, CellStaging::kBytes / stride);
+    if (!batch) return {};
+    uint8_t* base[2] = {};
+    size_t off = 0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.swa[(size_t) l]) continue;
+        for (int r = 0; r < 2; ++r) {
+            const SegKv& c = (r ? peer : main)[(size_t) l];
+            if (!off) base[r] = static_cast<uint8_t*>(c.k);
+            if (!base[r] || c.cs != (int64_t) stride || c.vcs != c.cs || c.k != base[r] + off ||
+                c.v != base[r] + off + half || c.cap < (int64_t) end) return {};
+        }
+        off += 2 * half;
+    }
+    if (off != stride) return {};
+    auto& stage = t.cell_staging;
+    std::unique_lock lock(stage.mutex, std::try_to_lock);
+    if (!lock || !stage.init(t.devs)) return {};
+
+    const auto wait = [&](int lane) {
+        for (int r = 0; r < 2; ++r)
+            if (cudaEventSynchronize(stage.ready[r][lane]) != cudaSuccess) return false;
+        return true;
+    };
+    const auto copy = [&](int lane, size_t at, size_t n) {
+        for (int r = 0; r < 2; ++r) {
+            const core::OnDevice on(t.devs[r]);
+            auto* host = stage.ptr(r, lane);
+            auto* dev = base[r] + at * stride;
+            if (cudaMemcpyAsync(save ? host : dev, save ? dev : host, n * stride,
+                                save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stage.stream[r]) != cudaSuccess ||
+                cudaEventRecord(stage.ready[r][lane], stage.stream[r]) != cudaSuccess) return false;
+        }
+        return true;
+    };
+    const auto convert = [&](int lane, size_t at, size_t n) {
+        return t.cell_workers.run(n, [&](int id, int workers) {
+            const size_t start = n * id / workers, count = n * (id + 1) / workers - start;
+            size_t offset = start * stride;
+            for (auto& layer : image) {
+                for (auto* buf : {&layer.k, &layer.v}) {
+                    if (!convert_cells(*buf, at + start, count, row, stage.ptr(0, lane) + offset,
+                                       stage.ptr(1, lane) + offset, stride, 2, {64, 8})) return false;
+                    offset += half;
+                }
+            }
+            return true;
+        });
+    };
+    // Always drain on failure. No caller may unmap cells while a transfer still uses them.
+    const auto run = [&] {
+        int lane = 0;
+        for (size_t at = first; at < end; at += batch, lane ^= 1) {
+            const size_t n = std::min(end - at, batch);
+            if constexpr (save) {
+                if (!copy(lane, at, n)) return false;
+                if (at != first && (!wait(1 - lane) || !convert(1 - lane, at - batch, batch))) return false;
+                if (at + n == end && (!wait(lane) || !convert(lane, at, n))) return false;
+            } else {
+                if (at - first >= 2 * batch && !wait(lane)) return false;
+                if (!convert(lane, at, n) || !copy(lane, at, n)) return false;
+            }
+        }
+        return true;
+    };
+    bool ok;
+    try {
+        ok = run();
+    } catch (...) {
+        stage.drain();
+        throw;
+    }
+    return stage.drain() && ok;
 }
 
 }  // namespace
@@ -197,16 +332,26 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     cudaStreamSynchronize(stream_);
     if (!split_sync() || !tensor_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
+    const size_t run = (size_t) positions * cell_bytes();
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
-        const LayerShape s = g_.shape(l);
-        const size_t run = (size_t) positions * cell_bytes();
-        core::ConversationKv k;
+        auto& k = kv.emplace_back();
         k.format = cell_format();
         k.page_size = 1;
         k.cells = positions;
-        k.heads = s.n_kv;
-        k.head_dim = s.hd;
+        k.heads = g_.n_kv;
+        k.head_dim = g_.hd;
+        k.k.resize_for_overwrite(run);
+        k.v.resize_for_overwrite(run);
+    }
+    if (m_.tensor() && m_.kv_type() == KvType::N4) {
+        if (auto ok = transfer_cells(*sh_->tensor, g_, caches_, tensor_caches_, kv, 0, positions))
+            return *ok ? model::Result{} : model::Result{model::Status::Error, "museglimmer: saving tensor cells failed"};
+    }
+    size_t i = 0;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        auto& k = kv[i++];
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
         const auto down = [&](const void* dev, core::ConversationBuffer& to) {
@@ -214,8 +359,6 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
                 return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
             });
         };
-        k.k.resize_for_overwrite(run);
-        k.v.resize_for_overwrite(run);
         if (m_.tensor()) {
             const KvType t = layer_kv(m_.kv_type(), false);
             const size_t half = (size_t) kv_cell_bytes(t, g_.n_kv / 2, g_.hd);
@@ -245,7 +388,6 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
             if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
                 return {model::Status::Error, "museglimmer: reading a cache back failed"};
         }
-        kv.push_back(std::move(k));
     }
     return {};
 }
@@ -256,14 +398,22 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     cudaStreamSynchronize(stream_);
     draft_reset(positions);
     if (!split_sync() || !tensor_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
+    const size_t run = (size_t) positions * cell_bytes();
+    const size_t layers = (size_t) std::count(g_.swa.begin(), g_.swa.end(), false);
+    if (kv.size() < layers) return {model::Status::Error, "museglimmer: a parked conversation has other layers"};
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& k = kv[j];
+        if (k.format != cell_format() || k.cells != positions || k.heads != g_.n_kv ||
+            k.head_dim != g_.hd || k.k.size() < run || k.v.size() < run)
+            return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
+    }
+    if (kv.size() == layers && m_.tensor() && m_.kv_type() == KvType::N4) {
+        if (auto ok = transfer_cells(*sh_->tensor, g_, caches_, tensor_caches_, kv, 0, positions))
+            return *ok ? model::Result{} : model::Result{model::Status::Error, "museglimmer: restoring tensor cells failed"};
+    }
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
-        const LayerShape s = g_.shape(l);
-        const size_t run = (size_t) positions * cell_bytes();
-        if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
-            kv[i].head_dim != s.hd || kv[i].k.size() < run || kv[i].v.size() < run)
-            return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
         const int64_t cs = caches_[(size_t) l].cs;
         const size_t row = cell_bytes();
         const auto up = [&](void* dev, const core::ConversationBuffer& from) {

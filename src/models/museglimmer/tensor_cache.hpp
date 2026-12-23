@@ -2,6 +2,8 @@
 // job until all its shards finish. Helpers never issue CUDA calls or grow buffers.
 #pragma once
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <array>
 #include <condition_variable>
@@ -75,6 +77,23 @@ public:
         job_ = nullptr;
         return ok && ok_;
     }
+};
+
+// One pair of alternating slabs per rank. Allocated only for a qualifying
+// transfer, shared across slots, and drained before returning to the scheduler.
+struct CellStaging {
+    static constexpr size_t kBytes = 2048u * 2080u;
+    std::mutex mutex;
+    int device[2] = {-1, -1};
+    cudaStream_t stream[2] = {};
+    cudaEvent_t ready[2][2] = {};
+    uint8_t* slab = nullptr;
+
+    ~CellStaging();
+    bool init(const int* devices);
+    void release();
+    bool drain() const;
+    uint8_t* ptr(int rank, int lane) const { return slab + (rank * 2 + lane) * kBytes; }
 };
 
 }  // namespace basalt::models::museglimmer

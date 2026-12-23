@@ -90,6 +90,7 @@ struct DraftHead {
 /// cards' inboxes are in one mapped page-locked slab.
 struct TensorShared {
     CellWorkers cell_workers;
+    CellStaging cell_staging;
     int devs[kTensorCards] = {0, 0};
     cudaStream_t stream1 = nullptr;
     std::unique_ptr<Shared> sh1;
