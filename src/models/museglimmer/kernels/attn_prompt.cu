@@ -395,25 +395,30 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             }
 #pragma unroll
             for (int nt = 0; nt < NK; ++nt)
-#pragma unroll
-                for (int c = 0; c < 2; ++c) mx = fmaxf(mx, v[nt][c]);
+                mx = fmaxf(mx, fmaxf(v[nt][0], v[nt][1]));
             mx = qmax(mx);
             const float mn = fmaxf(m[e], mx);
             const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+            // A fully masked leading tile still has a maximum of -infinity. Use a finite
+            // shift there so every masked score maps to zero through ex2(-infinity).
+            const float shift = mn == -INFINITY ? 0.f : mn;
             float sum = 0.f;
 #pragma unroll
             for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
-                    p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
+                    p[e][nt][c] = ex2(v[nt][c] - shift);
                     sum += p[e][nt][c];
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
+            // Long key runs rarely raise a row's maximum. Skip the identity scale together across the warp.
+            if (!C::kSelf || __any_sync(0xffffffffu, corr != 1.f)) {
 #pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                o[dt][2 * e] *= corr;
-                o[dt][2 * e + 1] *= corr;
+                for (int dt = 0; dt < NT; ++dt) {
+                    o[dt][2 * e] *= corr;
+                    o[dt][2 * e + 1] *= corr;
+                }
             }
         }
 #pragma unroll
@@ -596,9 +601,9 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) {
-        if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+        if (!try_launch_staged<I8, 32, 4>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {
-        if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        if (!try_launch_staged<N4, 32, 4>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
     } else {
         if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
     }

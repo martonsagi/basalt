@@ -1,5 +1,5 @@
 // tests/models/museglimmer/attn_parity.cpp - prompt and decode attention against a CPU reference in double over the same
-// queries and fp16 or int8 keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
+// queries and fp16 or int8 keys and values: 16 query heads per key/value head of 128, a sliding-window layer (window 2048, its ring
 // of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
 // without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/kernels/bf16_bits.hpp"
@@ -36,9 +36,10 @@ void ck(cudaError_t e) {
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
+template <int KV = 2>
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
          mg::KvType type = mg::KvType::F16, bool decode = false) {
-    constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
+    constexpr int G = 16, H = G * KV, HD = mg::kHeadDim;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -206,6 +207,9 @@ int main() {
     run("int8, global, expanded planes", 0, 4352, 4096, 160, 0.25, mg::KvType::I8);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
+    // A tensor shard uses one KV head. Staged INT8 and NVFP4 share the same 32-key fp16 attention kernel.
+    run<1>("tensor shard, global, sharp scores across many tiles", 0, 16401, 16384, 17, 0.6, mg::KvType::I8);
+    run<1>("tensor shard, masked first tile at a window boundary", 2048, 4128, 4094, 192, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
