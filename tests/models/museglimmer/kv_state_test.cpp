@@ -111,6 +111,20 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
         need(s.prefill_chunk(q), "one chunk at a time");
     }
     compare();
+    if (m.tensor()) {
+        check(s.prefill_window_rows() == kChunk && s.prefill_beside_rows() > kChunk &&
+              s.prefill_alone_rows() % kChunk == 0 && s.prefill_alone_rows() > kChunk &&
+              s.prefill_between_max_windows() == 2, "tensor reads between windows on the prompt grid");
+        q = p;
+        q.between = q.others = true;
+        for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
+            q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(kChunk, p.n_tokens - i);
+            q.rows_after = p.n_tokens - i - q.n_tokens;
+            q.more = q.rows_after > 0;
+            need(s.prefill_chunk(q), "tensor admission between decode rounds");
+        }
+        compare();
+    }
     // A session can resume inside a grid chunk. The first and last pieces are then both short.
     q = p;
     q.n_tokens = 219;

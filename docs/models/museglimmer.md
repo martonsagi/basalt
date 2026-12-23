@@ -125,6 +125,11 @@ its share of the window's rows, and the slots' drafter blocks run together in pa
 one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
 slots run, a slot's drafter reads its context from its first drafted round on.
 
+In tensor mode, a long text prompt gives running slots up to two decode windows between 2,048-token chunks.
+The slots and prompt take turns on the same thread because they share GPU resources. With no other slot decoding,
+a read can use both prompt lanes across four chunks before checking for a shorter waiting request. An active
+conversation can therefore keep streaming while a long prompt takes more time to reach its first token.
+
 ## Drafter
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):

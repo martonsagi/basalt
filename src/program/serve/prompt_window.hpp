@@ -91,15 +91,16 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
-/// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
+/// Between two prompt chunks, run at least one ready window. Stop at the window cap or half the chunk time.
 template <class Clock, class Ready, class Next>
-bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
+bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next, int max_windows = 0) {
     const auto start = Clock::now();
     const auto budget = (start - chunk_start) / 2;
+    int windows = 0;
     do {
         if (!ready()) break;
         if (!next()) return false;
-    } while (Clock::now() - start < budget);
+    } while ((max_windows <= 0 || ++windows < max_windows) && Clock::now() - start < budget);
     return true;
 }
 

@@ -215,6 +215,8 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// Optional cap on batch decode windows between synchronized prompt chunks. Zero uses only the time budget.
+    virtual int prefill_between_max_windows() const { return 0; }
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }

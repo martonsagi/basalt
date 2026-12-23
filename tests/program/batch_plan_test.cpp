@@ -93,6 +93,12 @@ void prompt_windows() {
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
 
+    start = TestClock::now();
+    TestClock::time += 100ms;
+    check(prompt_decode_windows(start, ready, next, 2) && windows == 7, "the window limit bounds a slow chunk's decode turn");
+    start = TestClock::now();
+    check(prompt_decode_windows(start, ready, next, 2) && windows == 8, "the time budget can end a turn before the limit");
+
     using basalt::program::serve::plan_prompt_grid;
     using basalt::program::serve::PromptGridSlice;
     constexpr int kInf = 1 << 30;

@@ -214,9 +214,14 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
-    // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.multi_card() ? 0 : kChunk; }
-    int prefill_beside_rows() const override { return 1; }
+    // Tensor prompt and decode share streams and scratch. Drain a whole grid chunk before serving the
+    // other slots on this thread. When alone, keep both prompt lanes busy across several chunks per turn.
+    int prefill_window_rows() const override { return m_.tensor() || !m_.multi_card() ? kChunk : 0; }
+    int prefill_alone_rows() const override { return m_.tensor() ? 4 * kChunk : prefill_window_rows(); }
+    int prefill_beside_rows() const override { return m_.tensor() ? kChunk + 1 : 1; }
+    int64_t prefill_between_min_rows() const override { return m_.tensor() ? kChunk : 0; }
+    // A long-context chunk takes longer to read, but the decoding slots still need just a short turn.
+    int prefill_between_max_windows() const override { return m_.tensor() ? 2 : 0; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;
