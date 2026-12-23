@@ -130,6 +130,8 @@ public:
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
+    bool tensor_p2p() const { return tensor_p2p_; }
+    bool peer_embedding() const { return peer_embedding_; }
     bool tensor() const { return tensor_; }
     bool multi_card() const { return cut_.split() || tensor_; }
     int cards() const { return tensor_ ? kTensorCards : cut_.cards(); }
@@ -183,6 +185,8 @@ private:
     model::Result tensor_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
     std::string tensor_report(int card) const;
     bool tensor_ = false;
+    bool tensor_p2p_ = false;
+    bool peer_embedding_ = false;
     std::vector<int> tensor_devs_;
     std::vector<LayerWeights> tensor_layers_;
 
@@ -223,7 +227,7 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
     const Geometry& g = m.geo();
     const Mat& em = m.embedding();
     if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
-    else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
+    else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm, m.peer_embedding());
 }
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or

@@ -200,11 +200,13 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
+/// Put a tensor embedding's scale bytes in token order once, on the card holding the table.
+void linearize_embed_scales(uint8_t* table, int64_t n_rows, int width);
 /// out[r] = rms(row tokens[r] of an NVFP4_PLANES table [n_rows][width]) (no weight): the code times its UE4M3 group scale
 /// times *scale (the table's FP32 tensor scale), then the weightless RMS norm (eps).
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
-                float* out, void* stream, bool norm = true);
+                float* out, void* stream, bool norm = true, bool linear = false);
 /// embed_rows over an MXFP8 table [n_rows][width] (132 bytes per 128 values, width a multiple of 128): the E4M3 code
 /// times the UE8M0 scale of its 32 values.
 void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,

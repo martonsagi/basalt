@@ -101,8 +101,8 @@ bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& er
     tensor_devs_ = {cards.cards[0].device, cards.cards[1].device};
     kernels::wgemm::plan_device(tensor_devs_[0]);
     core::plan_sms_device(tensor_devs_[0]);
-    int tried = 0;
-    core::enable_peer_access(kTensorCards, tried);
+    tensor_p2p_ = core::can_access_peer(tensor_devs_[0], tensor_devs_[1]) && core::can_access_peer(tensor_devs_[1], tensor_devs_[0]);
+    peer_embedding_ = peer_token_table(tensor_p2p_, cards.cards[0].free, cards.cards[1].free);
     return true;
 }
 
@@ -337,7 +337,8 @@ std::string MuseGlimmerModel::tensor_report(int card) const {
     if (!tensor_ || card < 0 || card >= kTensorCards) return {};
     const int n = pack_.geo.n_layers;
     std::string s = "layers 0-" + std::to_string(n - 1) + " (tensor shard " + std::to_string(card) + "/2)";
-    if (card == 0) s += ", embedding, head" + std::string(vis_.staged() ? ", image encoder's room" : "");
+    if (card == (peer_embedding_ ? 1 : 0)) s += ", embedding";
+    if (card == 0) s += ", head" + std::string(vis_.staged() ? ", image encoder's room" : "");
     return s;
 }
 
@@ -368,8 +369,21 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         return;
     }
 
+    const int d0 = ask.cards[0].device, d1 = ask.cards[1].device;
+    // A dry run may query capability without enabling or allocating on the link.
+    // The real load additionally requires successful integrity probes in both directions.
+    int fwd = 0, back = 0;
+    const bool peer = d0 != d1 && cudaDeviceCanAccessPeer(&fwd, d0, d1) == cudaSuccess &&
+                      cudaDeviceCanAccessPeer(&back, d1, d0) == cudaSuccess && fwd && back;
+    if (!peer) (void) cudaGetLastError();
+    const bool remote = peer_token_table(peer, ask.cards[0].free, ask.cards[1].free);
+    uint64_t embedding_w = 0;
     uint64_t sharded_layer_w = 0, replicated_norm_w = 0, main_only_w = 0, draft1_w = 0;
     for (const auto& [name, t] : pack.tensors) {
+        if (remote && (name == "token_embd.weight" || name == "token_embd.scale")) {
+            embedding_w += core::cuda_malloc_bytes(t.bytes);
+            continue;
+        }
         if (name.starts_with("dflash.")) {
             if (name.find(".ffn_gate.") != std::string::npos || name.find(".ffn_up.") != std::string::npos || name.find(".ffn_down.") != std::string::npos)
                 draft1_w += core::cuda_malloc_bytes(t.bytes / 2);
@@ -400,7 +414,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.role = i == 0 ? "main" : "tensor";
         c.free = ask.cards[(size_t) i].free;
         c.total = ask.cards[(size_t) i].total;
-        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
+        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w + embedding_w);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter, 0, true) : kSplitMargin;
         c.workspace = (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows, true)
                               : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr, true) +

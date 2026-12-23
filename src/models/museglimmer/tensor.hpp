@@ -27,6 +27,12 @@ struct Shared;
 
 constexpr int kTensorCards = 2;
 
+/// Move one of the two full vocabulary matrices off the main card only when the
+/// second card starts with at least as much room. The output head stays local.
+inline bool peer_token_table(bool verified, uint64_t main_free, uint64_t other_free) {
+    return verified && main_free != 0 && other_free >= main_free;
+}
+
 /// True when `g` divides evenly across two cards on NVFP4 tile boundaries.
 bool tensor_fits(const Geometry& g, std::string& err);
 

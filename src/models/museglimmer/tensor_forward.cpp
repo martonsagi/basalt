@@ -222,9 +222,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     }
 
     const InboxLayout L = inbox_layout(tile, E);
-    int fwd = 0, back = 0;   // (tensor_open enabled the pair)
-    p2p = cudaDeviceCanAccessPeer(&fwd, devs[0], devs[1]) == cudaSuccess &&
-          cudaDeviceCanAccessPeer(&back, devs[1], devs[0]) == cudaSuccess && fwd && back;
+    p2p = m.tensor_p2p();   // the verified pair used to place the token table
     constexpr size_t kErrBytes = 128;
     if (cudaHostAlloc(&host_slab, kErrBytes + (p2p ? 0 : 2 * L.total), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -357,12 +355,13 @@ KvSegs Session::kv_segs_rank(int l, int rank) const {
 void Session::tensor_begin(int rank, int rows) {
     TensorShared& ts = *sh_->tensor;
     const int E = g_.n_embd;
-    if (rank != 0) return tp_broadcast_recv(ts.sh1->x, ts.sh1->act, rows, E, ts.decode_link[1], ts.stream1);
-    Shared& x = *x_;
-    const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
-    wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-    tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
+    if (!m_.peer_embedding() && rank != 0) return tp_broadcast_recv(ts.sh1->x, ts.sh1->act, rows, E, ts.decode_link[1], ts.stream1);
+    // Both cards already have the token IDs. Fetch the packed rows over the verified link instead of broadcasting x and act.
+    Shared& x = rank == 0 ? *x_ : *ts.sh1;
+    const cudaStream_t st = rank == 0 ? stream_ : ts.stream1;
+    embed_tokens(m_, x.io, rows, x.x, st);
+    wg::norm_pack(x.x, m_.layer(0, rank).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+    if (!m_.peer_embedding()) tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], st);
 }
 
 void Session::tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tree) {
@@ -569,24 +568,26 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     if (k == 0) a.path[0] = &sh_->prompt, a.stream[0] = stream_;
     const int E = g_.n_embd;
     const int32_t* pos[kTensorCards] = {};
+    const bool lookup = tokens && m_.peer_embedding();
     {
         const core::OnDevice on(ts.devs[0]);
         pos[0] = tokens ? a.path[0]->tensor_embed(tokens, n, pos0, a.stream[0]) : a.path[0]->tensor_picture(pic, n, pos0, a.stream[0]);
-        cudaEventRecord(a.packed[0], a.stream[0]);
+        if (!lookup) cudaEventRecord(a.packed[0], a.stream[0]);
         a.path[0]->tensor_attn_input(0, 0, n, a.stream[0]);
     }
     {
         const core::OnDevice on(ts.devs[1]);
-        pos[1] = a.path[1]->positions(n, pos0, a.stream[1]);
-        cudaEventRecord(a.packed[1], a.stream[1]);
-    }
-    ts.send(a, 0, 0, a.path[1]->x_rows(), a.path[0]->x_rows(), 0, (size_t) n * E * 4);
-    {
-        const core::OnDevice on(ts.devs[1]);
-        cudaStreamWaitEvent(a.stream[1], a.sent[0][0], 0);
+        if (lookup) {
+            pos[1] = a.path[1]->tensor_embed(tokens, n, pos0, a.stream[1]);
+        } else {   // Pictures and host links still need the main card's expanded rows.
+            pos[1] = a.path[1]->positions(n, pos0, a.stream[1]);
+            cudaEventRecord(a.packed[1], a.stream[1]);
+            ts.send(a, 0, 0, a.path[1]->x_rows(), a.path[0]->x_rows(), 0, (size_t) n * E * 4);
+            cudaStreamWaitEvent(a.stream[1], a.sent[0][0], 0);
+        }
         a.path[1]->tensor_attn_input(0, 1, n, a.stream[1]);
     }
-    ts.wait_left(a, 0, 0);   // the main card's rows change from the first sum on
+    if (!lookup) ts.wait_left(a, 0, 0);   // the main card's rows change from the first sum on
     const auto each = [&](auto&& f) {
         for (int r = 0; r < kTensorCards; ++r) {
             const core::OnDevice on(ts.devs[r]);

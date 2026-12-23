@@ -2,6 +2,7 @@
 // attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks):
 // the same bits, at window widths and at a prompt chunk's rows.
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -135,6 +136,33 @@ T* zeros(size_t n) {
     cudaMemset(d, 0, n * sizeof(T));
     return d;
 }
+// Two scale tiles, including the row boundaries where the plane index changes.
+void embedding(int width, std::mt19937& g) {
+    constexpr int n = 256;
+    std::vector<uint8_t> table(basalt::kernels::nvfp4p::bytes(n, width));
+    for (auto& x : table) x = (uint8_t) (g() % 127);
+    const auto codes = basalt::kernels::nvfp4p::scale_offset(n, width);
+    for (size_t i = 0; i < codes; ++i) table[i] = (uint8_t) g();
+    uint8_t* d = up(table);
+    float* scale = up(std::vector<float>{0.25f});
+    std::vector<int32_t> ids(n);
+    for (int i = 0; i < n; ++i) ids[i] = (i * 73) % n;
+    int32_t* tokens = up(ids);
+    float* a = zeros<float>(2 * n * width);
+    float* b = zeros<float>(2 * n * width);
+    for (int norm = 0; norm < 2; ++norm)
+        mg::embed_rows(d, scale, n, tokens, n, width, 1.e-6f, a + norm * n * width, nullptr, norm != 0);
+    mg::linearize_embed_scales(d, n, width);
+    for (int norm = 0; norm < 2; ++norm)
+        mg::embed_rows(d, scale, n, tokens, n, width, 1.e-6f, b + norm * n * width, nullptr, norm != 0, true);
+    ok("linear embedding scales, normalized and raw", n, a, b, 2 * n * width * sizeof(float));
+    cudaFree(a);
+    cudaFree(b);
+    cudaFree(tokens);
+    cudaFree(scale);
+    cudaFree(d);
+}
+
 std::vector<float> rnd(size_t n, std::mt19937& g, float sd, float mean = 0.f) {
     std::normal_distribution<float> nd(mean, sd);
     std::vector<float> v(n);
@@ -295,6 +323,7 @@ int main() {
         return 77;
     }
     std::mt19937 g(7);
+    for (int width : {256, 6656, 8192}) embedding(width, g);
     for (int rows : {1, 2, 3, 5, 8, 15, 16, 17, 64, 2048}) glue(rows, g);
     for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})

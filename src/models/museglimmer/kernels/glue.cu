@@ -58,11 +58,23 @@ __device__ __forceinline__ float e2m1(int c) {
     return c & 8 ? -v[c & 7] : v[c & 7];
 }
 
+// A plane tile stores each token's four scale bytes 512 bytes apart. Gather a whole tile
+// before overwriting it, so a peer can fetch a row in contiguous transactions.
+__global__ void linearize_scales_kernel(uint32_t* scales, int width) {
+    extern __shared__ uint32_t tile[];
+    const int groups = width / 64;
+    scales += (size_t) blockIdx.x * 128 * groups;
+    for (int i = threadIdx.x; i < 128 * groups; i += blockDim.x)
+        tile[i] = scales[bk::nvfp4p::scale_index(i / groups, 4 * (i % groups), width) / 4];
+    __syncthreads();
+    for (int i = threadIdx.x; i < 128 * groups; i += blockDim.x) scales[i] = tile[i];
+}
+
 // One row: its NVFP4 values (code x group scale x tensor scale) into shared memory, then the weightless norm.
 constexpr int kEmbHeld = 16;   // code bytes a thread holds: rows up to 2 * 16 * kThreads values
 __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restrict__ table, const float* __restrict__ scale,
                                                           int64_t n_rows, const int32_t* __restrict__ tokens, int width, float eps,
-                                                          bool norm, float* __restrict__ out) {
+                                                          bool norm, bool linear, float* __restrict__ out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     extern __shared__ float row[];
@@ -77,7 +89,7 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
 #pragma unroll
     for (int j = 0; j < kEmbHeld; ++j) {
         const int b = threadIdx.x + j * kThreads;
-        if (b < width / 2) cv[j] = codes[b], sv[j] = scales[bk::nvfp4p::scale_index(tok, b / 8, width)];
+        if (b < width / 2) cv[j] = codes[b], sv[j] = scales[linear ? tok * (width / 16) + b / 8 : bk::nvfp4p::scale_index(tok, b / 8, width)];
     }
     float ss = 0.f;
 #pragma unroll
@@ -301,15 +313,25 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
 
 }  // namespace
 
+void linearize_embed_scales(uint8_t* table, int64_t n_rows, int width) {
+    if (!bk::nvfp4p::fits(n_rows, width) || width > 8192) throw std::invalid_argument("museglimmer: invalid embedding shape");
+    const int bytes = 128 * (width / 16);
+    auto* scales = reinterpret_cast<uint32_t*>(table + bk::nvfp4p::scale_offset(n_rows, width));
+    if (cudaFuncSetAttribute(linearize_scales_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess)
+        throw std::runtime_error("museglimmer: cannot set shared memory for token scales");
+    linearize_scales_kernel<<<(unsigned) (n_rows / 128), 256, bytes>>>(scales, width);
+    check("linearize_embed_scales");
+}
+
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
-                float* out, void* stream, bool norm) {
+                float* out, void* stream, bool norm, bool linear) {
     if (rows <= 0) return;
     if (width % 64) throw std::invalid_argument("museglimmer embed_rows: a width not a multiple of 64");
     if (width > 2 * kEmbHeld * kThreads) throw std::invalid_argument("museglimmer embed_rows: a row wider than 8192");
     const size_t smem = (size_t) width * sizeof(float);
     cudaFuncSetAttribute(embed_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
-                   width, eps, norm, out);
+                   width, eps, norm, linear, out);
     check("embed_rows");
 }
 

@@ -379,7 +379,6 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
 
 const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
-    const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
@@ -388,8 +387,7 @@ const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    embed_tokens(m, io_, rows, x_, st);
     return io_ + kChunk;
 }
 

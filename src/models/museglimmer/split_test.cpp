@@ -35,6 +35,12 @@ int main() {
     constexpr uint64_t kGiB = 1ull << 30;
     constexpr uint64_t kCardSlack = 256 * kMiB;
 
+    check(peer_token_table(true, 16 * kGiB, 16 * kGiB) && peer_token_table(true, 12 * kGiB, 16 * kGiB),
+          "the second card takes the embedding on a verified link with room");
+    check(!peer_token_table(false, 16 * kGiB, 16 * kGiB) && !peer_token_table(true, 16 * kGiB, 12 * kGiB) &&
+              !peer_token_table(true, 0, 0),
+          "host, smaller peer or unknown capacity keeps the embedding on the main card");
+
     // Fail each hand-off in turn. No consumer may run after a failed launch or wait.
     for (int n = 2; n <= kSplitCards; ++n) {
         bool ordered = true;

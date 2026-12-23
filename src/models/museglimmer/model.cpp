@@ -366,7 +366,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
     model::GpuCards split_cards = req.gpus;
-    tensor_ = false;
+    tensor_ = tensor_p2p_ = peer_embedding_ = false;
     tensor_devs_.clear();
     tensor_layers_.clear();
     if (req.gpus.mode == program::GpuMode::Tensor && req.gpus.cards.size() == kTensorCards) {
@@ -388,8 +388,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
-                  : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+    if (peer_embedding_) load_dev_ = device_of(1);
+    if (!(pack_.mx8 ? mx8_mat("token_embd", Vr, E, reads, file, embd_, err) : mat("token_embd", Vr, E, reads, file, embd_, err)))
+        return fail(err);
+    load_dev_ = device_;
+    if (!(pack_.mx8 ? mx8_mat("output", Vr, E, reads, file, head_, err) : mat("output", Vr, E, reads, file, head_, err)))
         return fail(err);
     if (const int64_t r0 = tensor_ && req.draft ? draft_head_rows0(g) : 0; r0 > 0) {   // card 1's share of the drafts' head
         load_dev_ = device_of(1);
@@ -590,6 +593,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (peer_embedding_) {
+        const core::OnDevice on(device_of(1));
+        linearize_embed_scales(const_cast<uint8_t*>(embd_.w), embd_.rows, (int) embd_.K);
+        if (cudaStreamSynchronize(nullptr) != cudaSuccess) return {model::Status::Error, "museglimmer: cannot prepare token scales"};
+    }
     const int cards = this->cards();
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {
@@ -633,6 +641,15 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         if (std::string e = core::kv_pool_context_refusal(cards > 1 ? floor_shapes_[(size_t) c].label : "", one, budget); !e.empty())
             return {model::Status::Error, e};
         kv_pool(c).pool.set_budget(budget);
+        if (tensor_) {
+            // The raw position count below excludes each active slot's fixed state and sliding windows.
+            // Size equal conversations with the same page rounding and graph allowance as the context check.
+            basalt::log::info("basalt museglimmer", "CUDA%d: KV budget %.1f MiB, spare %.1f MiB, %llu bytes per global position, "
+                              "estimated %lld positions per slot at %llu equal slots",
+                              device_of(c), (double) budget / kMiB, (double) pool_spares_[(size_t) c] / kMiB,
+                              (unsigned long long) position_bytes(c), (long long) one.fit(budget / active_slots),
+                              (unsigned long long) active_slots);
+        }
         all += budget;
         if (kv_floor_ != 0) {
             core::KvFloorShape held = floor_shapes_[(size_t) c];
@@ -656,7 +673,9 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     if (tensor_) {
-        const int n_kv = card < 0 ? g.n_kv : g.n_kv / 2;
+        // Each shard pads its cells independently, including 72-byte NVFP4 cells rounded to 80.
+        if (card < 0) return kTensorCards * position_bytes(0);
+        const int n_kv = g.n_kv / 2;
         for (int l = 0; l < g.n_layers; ++l)
             if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv_, false, n_kv);
         return n;
