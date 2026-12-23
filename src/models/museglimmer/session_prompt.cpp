@@ -48,6 +48,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             head_rows_ = 0;     // no logits for these rows
+            if (r.yield && r.yield->tokens > 0) break;
             continue;
         }
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path

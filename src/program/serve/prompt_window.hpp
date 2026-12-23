@@ -25,14 +25,17 @@ inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {
 
 /// Admission can defer a short prompt's tail. Newly admitted slots get a bounded turn before a parked read resumes.
 template <class Slots, class Halted, class Ready, class Next>
-bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
+bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next, bool grid_resume = false) {
+    // On a grid resume, allow a fast draft more tokens but cap the rounds to limit the delay to the reader.
+    const int rounds = grid_resume ? 8 : 64;
+    const int tokens = grid_resume ? 32 : 16;
     std::vector<bool> newly_admitted;
     for (const auto& s : slots) newly_admitted.push_back(s.active && s.produced <= 1);
-    for (int round = 0; round < 64 && !halted(); ++round) {
+    for (int round = 0; round < rounds && !halted(); ++round) {
         bool first = false;
         for (size_t b = 0; b < slots.size(); ++b) {
             const auto& s = slots[b];
-            first = first || (newly_admitted[b] && s.active && s.produced < std::min<int64_t>(s.max_new, 16));
+            first = first || (newly_admitted[b] && s.active && s.produced < std::min<int64_t>(s.max_new, tokens));
         }
         if (!first || !ready()) return true;
         if (!next()) return false;

@@ -264,6 +264,22 @@ void prompt_yield() {
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
 
+    slots = {{true, 1, 100}, {true, 5, 100}};
+    windows = 0;
+    check(prompt_first_windows(slots, [] { return false; }, ready, [&] {
+              ++windows;
+              slots[0].produced += 8;
+              return true;
+          }, true) && windows == 4, "a fast new draft reaches its first-turn target before a grid resumes");
+    slots[0].produced = 0;
+    windows = 0;
+    check(prompt_first_windows(slots, [] { return false; }, ready, [&] { ++windows; return true; }, true) && windows == 8,
+          "a stalled new slot cannot hold a grid resume past eight rounds");
+    slots[0].produced = 3;
+    windows = 0;
+    check(prompt_first_windows(slots, [] { return false; }, ready, [&] { ++windows; return true; }, true) && windows == 0,
+          "a running decoder gets no extra turn at a grid resume");
+
     using basalt::program::serve::prompt_first_windows_before_read;
     constexpr int kNoBeside = (std::numeric_limits<int>::max)();
     check(prompt_first_windows_before_read(true, 16384, 8192, 16384, kNoBeside),

@@ -127,8 +127,10 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 
 In tensor mode, a long text prompt gives running slots up to two decode windows between 2,048-token chunks.
 The slots and prompt take turns on the same thread because they share GPU resources. With no other slot decoding,
-a read can use both prompt lanes across four chunks before checking for a shorter waiting request. An active
-conversation can therefore keep streaming while a long prompt takes more time to reach its first token.
+the two prompt lanes can pipeline up to sixteen chunks. Before queuing another chunk, the reader checks for
+a shorter waiting request. It finishes the rows already in flight and keeps the prefix in its slot. Before the
+long read resumes, a newly admitted slot can take up to eight rounds, stopping early once it reaches 32 tokens
+or finishes. An ongoing decoder continues with its usual turns.
 
 ## Drafter
 

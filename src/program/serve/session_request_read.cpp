@@ -198,18 +198,18 @@ Flow SessionRequest::read_to(int64_t to) {
         ck_to = turn_at;
         to = n - 1;
     }
-    // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
-    // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
+    // Give newly admitted slots a bounded first turn before starting a long read or resuming a parked one.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
-    const bool first_turn_fresh =
-        at == read_from && !resumed_partial &&
+    const bool grid_resume = resumed_partial && rt_.session().prefill_grid_yieldable();
+    const bool first_turn_between =
+        at == read_from && (!resumed_partial || grid_resume) &&
         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
                                          rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
-    if (first_turn_resumed || first_turn_fresh) {
+    if (first_turn_resumed || first_turn_between) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
-                                  [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
-                                  [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                  [&] { return first_turn_between ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
+                                  [&] { return rt_.next_batch_window(); }, grid_resume)) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -386,7 +386,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
             const int grid = gs.grid;
-            const int64_t end = gs.end;
+            int64_t end = gs.end;
             on_grid = grid > 0;
             between = gs.between;
             ran = batch_running;
@@ -408,6 +408,16 @@ Flow SessionRequest::read_to(int64_t to) {
                     return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
                 };
                 pr.yield = &give_way;
+            } else if (grid > 0 && !batch_running && rt_.session().prefill_grid_yieldable() &&
+                       admission_can_yield(runtime_.admit_slot, rt_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) {
+                // A pipelined admission can stop inside a wide solo grid. Leave BYIELD queued for
+                // yield_admission after the model commits the rows it already submitted.
+                give_way.requested = [&, want = "BYIELD " + std::to_string(runtime_.admit_slot)](int read, int) {
+                    if (ck_to >= 0 && ck_to < to && base + read >= ck_to) return false;
+                    std::lock_guard<std::mutex> lk(runtime_.in_mu);
+                    return std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want) != runtime_.in_lines.end();
+                };
+                pr.yield = &give_way;
             }
             const auto start = Clock::now();
             chunk_start = start;
@@ -425,8 +435,11 @@ Flow SessionRequest::read_to(int64_t to) {
             }
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
-                at = base + give_way.tokens;
-                return park_prompt(give_way.chunk_rows);
+                end = base + give_way.tokens;
+                if (can_yield) {
+                    at = end;
+                    return park_prompt(give_way.chunk_rows);
+                }
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {

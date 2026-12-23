@@ -125,6 +125,31 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
         }
         compare();
     }
+    check(s.prefill_grid_yieldable() == m.tensor(), "only tensor mode yields inside a prompt grid");
+    if (m.tensor()) {
+        // One chunk is already queued on the second lane when the reader notices the shorter request.
+        // Include a resume from inside the first grid chunk, so reported lengths must be relative to q.pos.
+        for (const int offset : {0, 219}) {
+            if (offset) {
+                q = p;
+                q.n_tokens = offset;
+                need(s.prefill_chunk(q), "prefix before a yieldable read");
+            }
+            q = p;
+            q.pos = offset, q.tokens += offset, q.n_tokens -= offset;
+            model::PrefillYield yield;
+            yield.requested = [&](int read, int) { return offset + read >= 2 * kChunk; };
+            q.yield = &yield;
+            int progress = 0;
+            q.progress = [&](int n) { progress = n; };
+            need(s.prefill_chunk(q), "yield a tensor read with a chunk in flight");
+            check(yield.tokens == 2 * kChunk - offset && progress == yield.tokens, "yield reports all committed rows once");
+            q = p;
+            q.pos = offset + yield.tokens, q.tokens += q.pos, q.n_tokens -= (int) q.pos;
+            need(s.prefill_chunk(q), "resume a yielded tensor read");
+            compare();
+        }
+    }
     // A session can resume inside a grid chunk. The first and last pieces are then both short.
     q = p;
     q.n_tokens = 219;

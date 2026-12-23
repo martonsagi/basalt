@@ -656,6 +656,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     const bool two = !r.beside && !r.between;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
     int rows[2] = {}, done = t0, k = 0;
+    bool paused = false;
     try {
         for (int t = t0; t < r.n_tokens;) {
             const int64_t at = r.pos + t;
@@ -663,6 +664,11 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
             if ((at + n - 1) % kChunk < kRows) break;   // decode windows read it
             finish(k, rows[k], done);
             if (t > t0 && r.stop && r.stop()) break;
+            // t includes the other lane's queued rows. Drain them before reporting a resumable boundary.
+            if (t > t0 && r.yield && r.yield->requested && r.yield->requested(t, kChunk)) {
+                paused = true;
+                break;
+            }
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             tensor_prompt(r.tokens + t, nullptr, n, at, k, drafted, at + n < end);
             if (ds_ && !drafted) note_skip(*ds_, at, n);
@@ -678,6 +684,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
         ts.sync();
         throw;
     }
+    if (paused) r.yield->tokens = done;
     return done - t0;
 }
 
