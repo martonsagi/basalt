@@ -9,6 +9,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "models/museglimmer/pack.hpp"
+#include "models/museglimmer/tensor_cache.hpp"
 
 #include <cuda_runtime.h>
 
@@ -88,6 +89,7 @@ struct DraftHead {
 /// the other card sends it, and the flags it waits on) is in its own VRAM and the other card writes it; without, both
 /// cards' inboxes are in one mapped page-locked slab.
 struct TensorShared {
+    CellWorkers cell_workers;
     int devs[kTensorCards] = {0, 0};
     cudaStream_t stream1 = nullptr;
     std::unique_ptr<Shared> sh1;

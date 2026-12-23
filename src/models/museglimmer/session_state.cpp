@@ -2,6 +2,8 @@
 // global layers' cells, the KV pool's growth and trim.
 #include "models/museglimmer/session_internal.hpp"
 
+#include <type_traits>
+
 namespace basalt::models::museglimmer {
 
 namespace {
@@ -44,6 +46,57 @@ void unpack_cell(uint8_t* h0, uint8_t* h1, const uint8_t* full, int n_kv, const 
             std::memcpy(sc, full + codes + (size_t) h * part.scale, part.scale);
         }
     }
+}
+
+// Only the parked representation joins heads. Whole rows use the segment directly.
+// A cell split across segments has a private temporary in the shard that owns it.
+template <class Buffer>
+bool convert_cells(Buffer& buf, size_t first, size_t rows, size_t row, uint8_t* a, uint8_t* b, size_t stride,
+                   int heads, CellParts part) {
+    constexpr bool save = !std::is_const_v<Buffer>;
+    const bool n4 = heads == 2 && part.code == 64 && part.scale == 8 && row == 144;
+    uint8_t scratch[kMaxHeads * kHeadDim * sizeof(uint16_t)];
+    if (row > sizeof scratch) return false;
+    return buf.visit(first * row, rows * row, [&](auto* p, size_t n, size_t at) {
+        size_t in = at % row;
+        size_t i = at / row - first;
+        while (n) {
+            uint8_t *h0 = a + i * stride, *h1 = b + i * stride;
+            const size_t take = std::min(n, row - in);
+            auto* full = take == row ? p : scratch;
+            if constexpr (!save) {
+                if (take != row) std::memcpy(scratch + in, p, take);
+            }
+            if (save ? in == 0 : in + take == row) {
+                if (n4) {
+                    if constexpr (save) {
+                        std::memcpy(full, h0, 64);
+                        std::memcpy(full + 64, h1, 64);
+                        std::memcpy(full + 128, h0 + 64, 8);
+                        std::memcpy(full + 136, h1 + 64, 8);
+                    } else {
+                        std::memcpy(h0, full, 64);
+                        std::memcpy(h1, full + 64, 64);
+                        std::memcpy(h0 + 64, full + 128, 8);
+                        std::memcpy(h1 + 64, full + 136, 8);
+                        std::memset(h0 + 72, 0, 8);
+                        std::memset(h1 + 72, 0, 8);
+                    }
+                } else {
+                    if constexpr (save) pack_cell(full, row, h0, h1, heads, part);
+                    else unpack_cell(h0, h1, full, heads, part);
+                }
+            }
+            if constexpr (save) {
+                if (take != row) std::memcpy(p, scratch + in, take);
+            }
+            n -= take;
+            p += take;
+            in = 0;
+            ++i;
+        }
+        return true;
+    });
 }
 
 }  // namespace
@@ -178,21 +231,10 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
                     const core::OnDevice on1(m_.device_of(1));
                     if (!core::cells_copy(h1.data(), (uint8_t*) d1, 0, h1.size(), half, cs1, true)) return false;
                 }
-                std::vector<uint8_t> full(row);
-                size_t built = (size_t) -1;
-                return to.visit(0, to.size(), [&](uint8_t* p_buf, size_t n, size_t at) {
-                    for (size_t off = 0; off < n; ) {
-                        const size_t pos_i = (at + off) / row;
-                        const size_t in_r = (at + off) % row;
-                        const size_t take = std::min(n - off, row - in_r);
-                        if (built != pos_i) {
-                            pack_cell(full.data(), row, h0.data() + pos_i * half, h1.data() + pos_i * half, g_.n_kv, part);
-                            built = pos_i;
-                        }
-                        std::memcpy(p_buf + off, full.data() + in_r, take);
-                        off += take;
-                    }
-                    return true;
+                return sh_->tensor->cell_workers.run(positions, [&](int id, int workers) {
+                    const size_t first = (size_t) positions * id / workers, last = (size_t) positions * (id + 1) / workers;
+                    return convert_cells(to, first, last - first, row, h0.data() + first * half, h1.data() + first * half,
+                                         half, g_.n_kv, part);
                 });
             };
             if (!copy_pair(caches_[(size_t) l].k, caches_[(size_t) l].cs, tensor_caches_[(size_t) l].k, tensor_caches_[(size_t) l].cs, k.k) ||
@@ -236,18 +278,10 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             const CellParts part = cell_parts(t, g_.hd);
             std::vector<uint8_t> h0((size_t) positions * half), h1((size_t) positions * half);
             auto put_pair = [&](void* d0, int64_t cs0, void* d1, int64_t cs1, const core::ConversationBuffer& from) {
-                std::vector<uint8_t> full(row);
-                const bool ok = from.visit(0, run, [&](const uint8_t* p_buf, size_t n, size_t at) {
-                    for (size_t off = 0; off < n; ) {
-                        const size_t pos_i = (at + off) / row;
-                        const size_t in_r = (at + off) % row;
-                        const size_t take = std::min(n - off, row - in_r);
-                        std::memcpy(full.data() + in_r, p_buf + off, take);
-                        off += take;
-                        if (in_r + take == row)
-                            unpack_cell(h0.data() + pos_i * half, h1.data() + pos_i * half, full.data(), g_.n_kv, part);
-                    }
-                    return true;
+                const bool ok = sh_->tensor->cell_workers.run(positions, [&](int id, int workers) {
+                    const size_t first = (size_t) positions * id / workers, last = (size_t) positions * (id + 1) / workers;
+                    return convert_cells(from, first, last - first, row, h0.data() + first * half, h1.data() + first * half,
+                                         half, g_.n_kv, part);
                 });
                 if (!ok) return false;
                 {
