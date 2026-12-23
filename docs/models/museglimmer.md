@@ -178,6 +178,12 @@ values (`fp16`, `int8`, `fp8` and
 projections need NVFP4 tile boundaries: the heads, KV heads and MLP width must divide in half, and `n_embd`, the local query
 width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be multiples of 256; other shapes are refused.
 
+On the 30B model with two cards, each prompt lane expands quantized keys and values in its projection
+buffers through 212,992 positions. Once QGKV has consumed the packed inputs, their storage extends this
+to 250,432 positions. Through 287,296 positions the lane also saves the gate in the attention output
+buffer and writes the result in the unused tail of QGKV. Longer reads convert tiles as needed.
+The lane reuses the same allocation throughout, leaving the KV cache budget unchanged.
+
 ## Chat
 
 The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that

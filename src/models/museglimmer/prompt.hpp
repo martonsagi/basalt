@@ -28,6 +28,19 @@ struct Geometry;
 struct DraftState;
 struct Mat;
 
+// A TP lane has two equal projection buffers followed by the packed inputs and QGKV.
+// Leave the projections alone for short reads. Longer reads may borrow the packed inputs,
+// then the front of QGKV after preserving the gate. A zero stride keeps the original path.
+struct TensorStage {
+    size_t stride;
+    bool save_gate;
+};
+constexpr TensorStage tensor_stage(size_t need, size_t plane, size_t packed_end, size_t output_at) {
+    const size_t stride = (need + 255) & ~(size_t) 255;
+    if (stride <= plane || !packed_end || stride > (packed_end + output_at) / 2) return {0, false};
+    return {stride, stride > packed_end / 2};
+}
+
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
 public:
@@ -113,6 +126,7 @@ private:
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
     size_t stage_bytes_ = 0;
+    size_t tensor_stage_bytes_ = 0;    // shared by both planes up to qg_, zero without packed input reuse
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                           bool tensor = false);

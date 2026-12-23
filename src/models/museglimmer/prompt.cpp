@@ -52,26 +52,37 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     // for one pair of expanded key and value planes, shared by every layer.
     const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
     stage_bytes_ = plane * sizeof(float);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
-    // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
-    // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
-    // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
-    const size_t qp_at = (c.at + 255) & ~(size_t) 255;
+    x_ = c.take<float>(C * E);
+    const size_t stage_at = (c.at + 255) & ~(size_t) 255;
+    tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
+    // On TP the packed inputs are dead from QGKV until the MLP. Put them next to the two
+    // projections so long prompts can expand both planes across the combined space.
+    const bool borrow = tensor && !mx8 && !has_stq;
+    a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
+    auto packed = [&] {
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+    };
+    if (borrow) packed();
+    // STQ needs qp_ first for its single-matrix hi_in[0] while qg_ or att_ is live. Its MLP
+    // reuses all three for hi_in[0..1] and hi_down. TP can put qg_ first for extra staging.
+    const size_t pool_at = (c.at + 255) & ~(size_t) 255;
+    tensor_stage_bytes_ = borrow ? pool_at - stage_at : 0;
+    if (borrow) qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     qp_ = c.take<float>(C * qd);
-    const size_t qp_bytes = c.at - qp_at;
-    qg_ = c.take<float>(C * (2 * qd + 2 * kd));
+    const size_t qp_bytes = C * qd * sizeof(float);
+    if (!borrow) qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
-    const size_t attn_pool_bytes = c.at - qp_at;
+    const size_t attn_pool_bytes = c.at - pool_at;
     // A tensor lane takes its draft taps after the attention and commits them after the last layer, all on
     // the same stream. The next layer's quantized input and the accumulated taps stay live across that boundary.
-    Carve taps{c.base, qp_at};
+    Carve taps{c.base, pool_at};
     if (tensor && use_draft) {
         wb_ = taps.take<uint16_t>(E * E);
         blas_ws_ = taps.take<uint8_t>(kBlasWorkspace);
         dact_ = taps.take<uint16_t>(C * E);
         c.at = std::max(c.at, taps.at);
     }
-    a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
@@ -79,8 +90,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         plan_ = c.take<int32_t>(4);
         plan_rows_ = 0;
     } else {
-        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
-        a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+        if (!borrow) packed();
         gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     }
     if (has_stq) {
@@ -93,8 +103,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.max_rows = (int) C;
             stq_.max_e = max_e;
             stq_.max_f = (int64_t) F;
-            stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
-            stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
+            stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + pool_at) : nullptr;
+            stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + pool_at + hi_down_off) : nullptr;
             stq_.attn_pool_bytes = qp_bytes;
             stq_.mlp_pool_bytes = attn_pool_bytes;
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
@@ -439,10 +449,26 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
         a.stage_k = tmp_;
         a.stage_v = mlp_;
         a.stage_bytes = stage_bytes_;
+        const size_t cells = (size_t) std::min<int64_t>(cache.cap, pos0 + rows);
+        const size_t tail = (size_t) kChunk * (QG - qd);
+        const auto plan = tensor_stage(cells * kd * sizeof(uint16_t), stage_bytes_, tensor_stage_bytes_, tail * sizeof(float));
+        if (plan.stride) {
+            // After prep only the gate survives in qg_. If the packed inputs alone do not
+            // suffice, save the gate to att_ and return the result in the tail of qg_.
+            if (plan.save_gate) {
+                const size_t pitch = qd * sizeof(float);
+                const auto e = cudaMemcpy2DAsync(att_, pitch, a.gate, QG * sizeof(float), pitch, rows, cudaMemcpyDeviceToDevice, st);
+                if (e != cudaSuccess) throw std::runtime_error(std::string("museglimmer: pack attention gates: ") + cudaGetErrorString(e));
+                a.gate = att_, a.ld_gate = qd;
+                a.out = qg_ + tail;
+            }
+            a.stage_v = reinterpret_cast<uint8_t*>(tmp_) + plan.stride;
+            a.stage_bytes = plan.stride;
+        }
     }
     attn_prompt(a, rows, st);
     cudaEventRecord(read, st);
-    fp4d::quantize(att_, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
+    fp4d::quantize(a.out, rows, qd, qd, outbox(true), reinterpret_cast<float*>(outbox(true) + fp4d::act_bytes(rows, qd)), st);
 }
 
 void PromptPath::tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st) {

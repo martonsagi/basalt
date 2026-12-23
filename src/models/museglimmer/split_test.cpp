@@ -227,6 +227,18 @@ int main() {
             selector.n_vocab = 128;
             selector.draft.rank = 256;
             check(!peer_draft_selector(selector, true), "no selector on the peer without a peer head");
+            // Stock TP2, per lane. Two 52 MiB outputs, two FP4 inputs (codes and scales),
+            // then all of QGKV except the part reserved for the result.
+            constexpr size_t plane = kChunk * 6656u * sizeof(float);
+            constexpr size_t packed_end = 2 * plane + kChunk * (6656u + 9984u) * 9 / 16;
+            constexpr size_t output_at = kChunk * (2048u + 2 * 128u) * sizeof(float);
+            const auto stage = [](size_t cells) { return tensor_stage(cells * 256, plane, packed_end, output_at); };
+            check(!stage(212992).stride && stage(212993).stride && !stage(212993).save_gate,
+                  "packed inputs extend the tensor planes past 208 Ki positions");
+            check(!stage(250432).save_gate && stage(250433).save_gate && stage(262306).save_gate,
+                  "tensor staging saves the gate only when it borrows QGKV");
+            check(stage(287296).stride && !stage(287297).stride && !tensor_stage(plane + 256, plane, 0, output_at).stride,
+                  "tensor staging falls back beyond the output boundary or without packed inputs");
             const auto one = PromptPath::bytes(g, true);
             const auto main = PromptPath::bytes(g, true, false, 0, false, true);
             const auto peer = PromptPath::bytes(g, false, false, 0, false, true);
