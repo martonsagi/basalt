@@ -43,8 +43,9 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, bool tensor) {
+    const size_t C = kChunk, E = (size_t) g.n_embd, cards = tensor ? 2 : 1;
+    const size_t qd = (size_t) g.n_head * g.hd / cards, kd = (size_t) g.n_kv * g.hd / cards, F = (size_t) g.n_ff / cards;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // The two projection outputs are dead during attention. Size their storage
@@ -61,6 +62,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
+    // A tensor lane takes its draft taps after the attention and commits them after the last layer, all on
+    // the same stream. The next layer's quantized input and the accumulated taps stay live across that boundary.
+    Carve taps{c.base, qp_at};
+    if (tensor && use_draft) {
+        wb_ = taps.take<uint16_t>(E * E);
+        blas_ws_ = taps.take<uint8_t>(kBlasWorkspace);
+        dact_ = taps.take<uint16_t>(C * E);
+        c.at = std::max(c.at, taps.at);
+    }
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
@@ -97,19 +107,22 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     } else {
         stq_ = StqPromptScratch{};
     }
-    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        if (!tensor) {
+            wb_ = c.take<uint16_t>(E * E);
+            blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        }
         zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc_ = c.take<float>(C * E);
+        if (!tensor) dact_ = c.take<uint16_t>(C * E);
+        cpos_ = c.take<int32_t>(C * 3);
     }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, bool tensor) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, tensor);
     return c.at;
 }
 
@@ -128,7 +141,10 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
-    const bool use_draft = m.has_drafter();
+    // Tensor prompt taps and their context projections run only on the main card.
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const bool use_draft = m.has_drafter() && (!m.tensor() || dev == m.device());
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
@@ -152,8 +168,6 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
             return false;
         }
         blas_ = h;
-        int dev = 0;
-        cudaGetDevice(&dev);
         if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
@@ -181,11 +195,11 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
-    const bool use_draft = m_->has_drafter();
+    const bool use_draft = blas_ != nullptr;
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
     const int64_t cells = !m_->multi_card() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, m_->tensor());
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -193,7 +207,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, m_->tensor());
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }

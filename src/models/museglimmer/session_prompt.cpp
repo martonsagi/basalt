@@ -110,26 +110,33 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+    // Both tensor lanes on the encoder's card are idle. Restore them together even on a refused loan.
+    PromptPath* ahead = sh->tensor ? sh->tensor->ahead[0].get() : nullptr;
+    const auto restore = [sh, ahead](std::string& e) {
+        const bool ok = sh->prompt.unpark(e);
+        return (!ahead || ahead->unpark(e)) && ok;
+    };
+    const auto release = [restore] {
+        std::string e;
+        if (!restore(e)) {
+            basalt::log::error("basalt museglimmer", "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
+            std::abort();
+        }
+    };
+    enc.set_lender({[sh, ahead, spare, restore](uint64_t want, std::string& e) {
                         sh->prompt.park();
+                        if (ahead) ahead->park();
                         size_t free_b = 0, total_b = 0;
                         cudaMemGetInfo(&free_b, &total_b);
                         if (free_b >= want + spare) return true;
                         std::string ue;
-                        if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
+                        if (!restore(ue)) basalt::log::error("basalt museglimmer", "the prompt path buffers: %s", ue.c_str());
                         e = "no device memory for the image encoder (" + std::to_string((unsigned long long) (want >> 20)) +
                             " MiB beside the card's " + std::to_string((unsigned long long) (spare >> 20)) + " MiB spare; " +
                             std::to_string((unsigned long long) (free_b >> 20)) + " MiB free with the prompt path's buffers lent)";
                         return false;
                     },
-                    [sh] {
-                        std::string e;
-                        if (!sh->prompt.unpark(e)) {   // no prompt may run without them: the card is out of memory it just had
-                            basalt::log::error("basalt museglimmer",
-                                               "the prompt path's buffers lent to the image encoder cannot come back: %s", e.c_str());
-                            std::abort();
-                        }
-                    }});
+                    release});
     return {};
 }
 

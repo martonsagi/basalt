@@ -42,9 +42,6 @@ uint64_t main_reserve(const model::LoadRequest& req) {
     return (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;
 }
 
-/// The second prompt lane's buffers on a card (TensorShared::ahead).
-uint64_t lane_bytes(const Geometry& g, bool drafter) { return core::cuda_malloc_bytes(PromptPath::bytes(g, drafter)); }
-
 }  // namespace
 
 int64_t draft_head_rows0(const Geometry& g) {
@@ -309,9 +306,8 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
         const uint64_t spare = c == 0 ? reserve + vision_extra : kSplitMargin;
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), pool_rows, gran, 0, g.n_layers, c == 0, g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(device_of(c));
-        const uint64_t own = lane_bytes(g, has_drafter()) +
-                             (c == 0 ? shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows) + kSessionOwn
-                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, wr) + kCardSlack +
+        const uint64_t own = (c == 0 ? shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows, true) + kSessionOwn
+                                    : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, wr, true) + kCardSlack +
                                            (has_drafter() ? draft_head_bytes1(g, wr) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
@@ -405,10 +401,10 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.free = ask.cards[(size_t) i].free;
         c.total = ask.cards[(size_t) i].total;
         c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
-        c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
-        c.workspace = lane_bytes(g, drafter) + (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows)
-                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr) +
-                                                            (drafter ? draft_head_bytes1(g, wr) : 0));
+        c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter, 0, true) : kSplitMargin;
+        c.workspace = (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows, true)
+                              : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr, true) +
+                                    (drafter ? draft_head_bytes1(g, wr) : 0));
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, pool_rows, gran, 0, g.n_layers, i == 0, g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(c.device);
         const uint64_t conv = shape.plan.conv(want);

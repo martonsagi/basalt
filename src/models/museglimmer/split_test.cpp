@@ -208,6 +208,22 @@ int main() {
         mp.geo.hd = 128;
         mp.geo.window = 2048;
         mp.geo.n_vocab = 202048;
+        {
+            Geometry g = mp.geo;
+            g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
+            g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+            const auto one = PromptPath::bytes(g, true);
+            const auto main = PromptPath::bytes(g, true, false, 0, false, true);
+            const auto peer = PromptPath::bytes(g, false, false, 0, false, true);
+            check(main + 128 * kMiB < one && peer < main, "tensor prompt lanes share draft scratch only on the main card");
+            const auto rounded = [](uint64_t n) { return cm::cuda_malloc_bytes(n); };
+            check(later_card_bytes(g, 4, true, false, false, kRows, true) ==
+                      later_card_bytes(g, 4, true) - rounded(one) + 2 * rounded(peer),
+                  "tensor peer counts two local prompt lanes without prompt drafting");
+            check(shared_bytes(g, 0, KvType::N4, 4, true, false, false, kRows, true) ==
+                      shared_bytes(g, 0, KvType::N4, 4, true) - rounded(one) + 2 * rounded(main),
+                  "tensor main counts both prompt lanes with draft scratch");
+        }
         mp.geo.swa.assign(52, true);
         for (int l = 3; l < 52; l += 4) mp.geo.swa[(size_t) l] = false;
         auto add_t = [&](const std::string& name, int type, uint64_t bytes) {

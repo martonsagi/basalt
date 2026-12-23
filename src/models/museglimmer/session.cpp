@@ -73,7 +73,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool tensor) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
@@ -87,7 +87,9 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8, rows);
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
+    const int64_t cells = !tensor && kv != KvType::F16 ? context : 0;
+    const uint64_t lane = PromptPath::bytes(g, use_draft, pack.has_stq, cells, pack.mx8, tensor);
+    sum += (tensor ? 2 : 1) * core::cuda_malloc_bytes(lane);
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -96,7 +98,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int rows, bool tensor) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -105,7 +107,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     };
     Shared s;
     lay_shared(s, g, std::max(rows, window_rows(sessions)), false, count, false, false, has_stq, mx8);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
+    const uint64_t lane = PromptPath::bytes(g, drafter && !tensor, has_stq, 0, mx8, tensor);
+    return sum + (tensor ? 2 : 1) * core::cuda_malloc_bytes(lane);
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
