@@ -1,14 +1,50 @@
 # Basalt P2P
 
-An unofficial fork of [Basalt](https://github.com/jesdga95/basalt) for **multi-GPU inference on consumer NVIDIA Blackwell cards**.
-The current focus is [Muse Glimmer 1.5 30B](docs/models/museglimmer.md) on two 16 GB GeForce RTX 5060 Ti GPUs.
-This work tunes inference and memory use. It leaves the model weights unchanged.
+An unofficial [Basalt](https://github.com/jesdga95/basalt) fork for **multi-GPU inference on consumer NVIDIA Blackwell cards**.
+The focus is [Muse Glimmer 1.5 30B](docs/models/museglimmer.md) on **two 16 GB GeForce RTX 5060 Ti GPUs**.
+This fork tunes inference while keeping the model weights unchanged.
 
-**Use `dev-glimmer-tp` for the fork.** The default `main` branch tracks upstream separately and can lag behind it.
-The [upstream releases](https://github.com/jesdga95/basalt/releases) ship upstream code.
-[Development checkpoints](https://github.com/martonsagi/basalt-p2p/tags) pin the fork builds used in comparisons.
+**[Build the fork](#build-and-check-the-gpu-link)** from `dev-glimmer-tp` · [Benchmark details](docs/basalt-p2p-benchmarks.md) · [Controls](#controls-and-rollback)
+
+## Measured results
+
+With two-way tensor parallelism (TP2), generating 1,200 chat tokens took **7.5 seconds**, down from 19.2.
+The first token on a fresh 128K prompt arrived in **36.7 seconds**, down from 83.9.
+
+| Single request · tokens/s | v8.11 split | Current TP2 | Speedup |
+|---|---:|---:|---:|
+| Story output (HTTP) | 54.1 | **126.2** | **2.33×** |
+| Chat output | 62.6 | **159.4** | **2.55×** |
+| Numbered JSON output | 259.7 | **749.2** | **2.88×** |
+| 16K prefill | 3,319 | **5,804** | **1.75×** |
+| 32K prefill | 2,870 | **5,439** | **1.90×** |
+| 64K prefill | 2,248 | **4,678** | **2.08×** |
+| 80K prefill | 2,051 | **4,380** | **2.14×** |
+| 128K prefill | 1,566 | **3,584** | **2.29×** |
+
+The same machine ran [v8.11](https://github.com/martonsagi/basalt-p2p/commit/6bdfa55a587f0990804685a9c8b309c5264cb062)
+and the [headroom checkpoint](https://github.com/martonsagi/basalt-p2p/tree/checkpoint-glimmer-tp-headroom-20261224)
+twice each, with the same NVFP4 pack, high reasoning effort, undervolt and **180 W driver limit per GPU**.
+Both builds had peer access. The gains include changes to GPU placement, the engine and speculative decoding.
+Output counts include reasoning. All 20 prefill tests started with zero cached tokens.
+
+On the [179-token lighthouse prompt](docs/basalt-p2p-benchmarks.md#short-writing-prompt), the wait for the first
+streamed token fell from **203 to 104 ms**. Dividing prompt length by that wait gives **881 → 1,714 tokens/s**.
+This includes HTTP and scheduling overhead. The longer prefill tests time prompt processing inside the engine.
+
+### Concurrent requests and prefix reuse
+
+- **291.7 tokens/s across two chats** and **823.9 tokens/s across two 200-record JSON lists**. These are combined
+  HTTP rates including reasoning. The JSON benchmark checks all 400 records.
+- **0.289 seconds to the first token** for a second request while the first was still generating. It reused 79,968
+  of 79,986 input tokens from the shared system message. This was a single cache-hit test.
+
+[See all four passes, prompts, sampling settings and earlier checkpoints](docs/basalt-p2p-benchmarks.md).
 
 ## Build and check the GPU link
+
+The default `main` branch tracks upstream separately and can lag behind it. The [release downloads](https://github.com/jesdga95/basalt/releases) ship upstream code.
+[Development tags](https://github.com/martonsagi/basalt-p2p/tags) pin builds of this fork.
 
 On Linux, check the [build requirements](docs/building.md#what-a-build-needs) and make sure both GPUs have room
 for the model. If another server already has the pack loaded, check its log before trying to start a second copy.
@@ -34,31 +70,15 @@ through mapped RAM, but the direct peer optimizations below require P2P.
 ## What changes in Glimmer
 
 - **Two-GPU tensor parallelism.** Building on [upstream PR #4188](https://github.com/jesdga95/basalt/pull/4188),
-  both GPUs process each layer. With a verified peer link the second card can hold the token embeddings and
-  draft selector and share output scoring for short verification windows.
-- **Long prompts.** Both cards reuse projection buffers for prompt reads. A second request with a matching text
-  prefix can copy a checkpoint from an active slot and then continue independently. Retaining checkpoints can use more RAM.
-- **Speculative decoding.** The CPU proposes counters, repeated records and reordered fields. The target model
-  verifies each token. Two concurrent series can share a verification batch when both fit the available memory.
-
-### Measured results
-
-These are two **fork checkpoints** on the same pair of GPUs, with a 180 W driver limit per card and the same undervolt.
-[A](https://github.com/martonsagi/basalt-p2p/commit/639e95ea3686e490e178c8f09217d8bfc74c5e71) is the integrated build.
-[B](https://github.com/martonsagi/basalt-p2p/commit/f901d7465df4f75e5e39dd89e5922cf816122de3) adds active prefix reuse,
-paired drafting and field copying. Rates are output tokens per second.
-
-| Workload | A | B | Change |
-|---|---:|---:|---:|
-| Two simultaneous chats, combined | 273.9 | 292.5 | +6.8% |
-| Two simultaneous JSON lists, combined | 720.4 | 788.6 | +9.5% |
-| Single native conversation | 159.38 | 159.36 | −0.02% |
-| Single native structured generation | 702.24 | 701.74 | −0.07% |
-
-The gains here apply to the concurrent workloads. Single-stream decode and cold prompt reads were essentially unchanged.
-These runs measure the difference between A and B. Both used P2P.
-
-See the [four individual runs, hardware settings and prompts](docs/basalt-p2p-benchmarks.md) to compare workloads.
+  both GPUs process each layer. With direct peer access, the second card can hold the token embeddings and draft
+  selector and share output scoring for short verification windows.
+- **More room for context.** The two GPUs share **1,981,102 KV positions** in this run, up from 1,576,463.
+  Four slots share that pool. A single request can use up to 1,048,576 positions.
+- **Long prompts.** Both cards reuse projection buffers for prompt reads. An overlapping request can copy a matching
+  text prefix from another slot and continue independently. Retaining checkpoints can use more RAM.
+- **Speculative decoding.** The CPU predicts repeated records, reordered fields and counters even when a value
+  grows from 999 to 1000. The model verifies the proposed tokens. Two matching sequences can skip a redundant
+  neural draft together.
 
 ## Controls and rollback
 
@@ -71,7 +91,7 @@ Set a control to `off`, save, restart and reload the preset. Check the matching 
 | `series-draft` | Return to ordinary draft lookup | `series_draft` |
 | `shared-draws` | Restore the previous mapping of random draws, which can change seeded output | `shared_draws` |
 
-For the complete earlier build, use the [integrated checkpoint](https://github.com/martonsagi/basalt-p2p/tree/checkpoint-glimmer-tp-integrated-20261224)
+For the build immediately before the headroom changes, use the [previous checkpoint](https://github.com/martonsagi/basalt-p2p/tree/checkpoint-glimmer-tp-next-20261224)
 with its matching server files. Keep separate caches for split and tensor modes. See the [Glimmer guide](docs/models/museglimmer.md#several-cards)
 for pack compatibility and rounding differences.
 
