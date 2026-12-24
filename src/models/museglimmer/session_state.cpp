@@ -147,6 +147,25 @@ bool convert_cells(Buffer& buf, size_t first, size_t rows, size_t row, uint8_t* 
     });
 }
 
+// Each tensor rank owns one contiguous range of global layers, with K then V at each position.
+bool tensor_planes(const Geometry& g, const std::vector<SegKv>& main, const std::vector<SegKv>& peer,
+                   size_t end, size_t stride, uint8_t* (&base)[2]) {
+    constexpr size_t half = 80;
+    if (g.n_kv != 2 || g.hd != kHeadDim || main.size() < (size_t) g.n_layers || peer.size() < (size_t) g.n_layers) return false;
+    size_t off = 0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        if (g.swa[(size_t) l]) continue;
+        for (int r = 0; r < 2; ++r) {
+            const SegKv& c = (r ? peer : main)[(size_t) l];
+            if (!off) base[r] = static_cast<uint8_t*>(c.k);
+            if (!base[r] || c.cs != (int64_t) stride || c.vcs != c.cs || c.k != base[r] + off ||
+                c.v != base[r] + off + half || c.cap < (int64_t) end) return false;
+        }
+        off += 2 * half;
+    }
+    return off && off == stride;
+}
+
 // The tensor pool lays all global K/V planes side by side for each position.
 // Copy that run once per card. Transpose it on the host into the existing
 // layer-major snapshot, overlapping conversion with the other slab's transfer.
@@ -162,18 +181,7 @@ std::optional<bool> transfer_cells(TensorShared& t, const Geometry& g, const std
     const size_t batch = std::min<size_t>(kChunk, CellStaging::kBytes / stride);
     if (!batch) return {};
     uint8_t* base[2] = {};
-    size_t off = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        if (g.swa[(size_t) l]) continue;
-        for (int r = 0; r < 2; ++r) {
-            const SegKv& c = (r ? peer : main)[(size_t) l];
-            if (!off) base[r] = static_cast<uint8_t*>(c.k);
-            if (!base[r] || c.cs != (int64_t) stride || c.vcs != c.cs || c.k != base[r] + off ||
-                c.v != base[r] + off + half || c.cap < (int64_t) end) return {};
-        }
-        off += 2 * half;
-    }
-    if (off != stride) return {};
+    if (!tensor_planes(g, main, peer, end, stride, base)) return {};
     auto& stage = t.cell_staging;
     std::unique_lock lock(stage.mutex, std::try_to_lock);
     if (!lock || !stage.init(t.devs)) return {};
@@ -329,6 +337,45 @@ size_t Session::cells_bytes(int64_t positions) const {
 // Only accept a complete, physically restored image in this model's exact layout.
 bool Session::reuses_restored_cells() const {
     return m_.tensor() && m_.kv_type() == KvType::N4 && g_.n_kv == 2 && g_.hd == kHeadDim;
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    if (!src || src == this || &src->m_ != &m_ || !copies_cells() || src->stale_ || positions <= 0 ||
+        positions > m_.context() || positions > (int64_t) src->hist_.size() || src->pooled_.size() != kTensorCards)
+        return false;
+    for (const auto& pool : src->pooled_)
+        if (positions > pool.backed()) return false;
+    return true;
+}
+
+// The serving loop holds the source checkpoint through this call. Its global prefix is immutable.
+// The checkpoint restores the sliding rings and history separately and resets the drafter at that position.
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions)) return {model::Status::Refused, "museglimmer: unavailable tensor prefix"};
+    auto& src = static_cast<Session&>(from);
+    if (auto b = kv_back(positions); !b.ok()) return b;
+    if (cudaStreamSynchronize(src.stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess ||
+        !tensor_sync() || !src.cards_met() || !cards_met())
+        return {model::Status::Error, "museglimmer: tensor prefix stream failed"};
+    const size_t stride = cells_bytes(1) / cell_bytes() * kv_cell_bytes(KvType::N4, 1, g_.hd);
+    uint8_t* in[2] = {};
+    uint8_t* out[2] = {};
+    if (!tensor_planes(g_, src.caches_, src.tensor_caches_, positions, stride, in) ||
+        !tensor_planes(g_, caches_, tensor_caches_, positions, stride, out))
+        return {model::Status::Error, "museglimmer: tensor prefix layout mismatch"};
+    stale_ = true;
+    bool ok = true;
+    for (int r = 0; r < kTensorCards; ++r) {
+        const core::OnDevice on(m_.device_of(r));
+        ok &= cudaMemcpyAsync(out[r], in[r], (size_t) positions * stride, cudaMemcpyDeviceToDevice,
+                              r ? sh_->tensor->stream1 : stream_) == cudaSuccess;
+    }
+    // Drain both even when a submission or completion failed.
+    ok &= cudaStreamSynchronize(stream_) == cudaSuccess;
+    ok &= tensor_sync();
+    if (!ok) return {model::Status::Error, "museglimmer: tensor prefix copy failed"};
+    return {};
 }
 
 size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {

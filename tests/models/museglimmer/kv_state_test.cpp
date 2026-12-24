@@ -177,7 +177,8 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards) {
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = kContext;
-    req.sessions = 1;
+    const bool copy = cards == Cards::Tensor && std::strcmp(kv, "nvfp4") == 0;
+    req.sessions = copy ? 2 : 1;
     req.kv = kv;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
@@ -236,6 +237,26 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards) {
     const size_t cell = name == "nvfp4" ? 144 : name == "int8" ? 272 : name == "fp8" ? 256 : 512;
     check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
           "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
+    check(s.copies_cells() == copy, "only multi-session tensor NVFP4 copies checkpoints" + at_kv);
+    if (copy) {
+        model::ModelSession& dst = *started.sessions[1];
+        need(dst.prepare(), "prepare second session");
+        check(!s.can_copy_cells_from(s, at) && !dst.can_copy_cells_from(s, -1) &&
+              !dst.can_copy_cells_from(s, at + 25) && !s.can_copy_cells_from(dst, at),
+              "reject self, invalid positions and unfilled sources");
+        need(dst.copy_cells_from(s, at), "copy both rank prefixes");
+        check(restore(dst, state, at), "restore copied checkpoint rings");
+        std::vector<int32_t> history(prompt);
+        history.insert(history.end(), lead.begin(), lead.end() - 1);
+        need(dst.set_history(history.data(), at), "restore copied checkpoint history");
+        std::vector<core::ConversationKv> other;
+        need(dst.save_cells(other, at), "save copied cells");
+        check(other.size() == cells.size() && std::equal(cells.begin(), cells.end(), other.begin(),
+              [](const auto& x, const auto& y) { return x.k == y.k && x.v == y.v; }), "both tensor halves copy byte for byte");
+        check(greedy(dst, lead.back(), at, 24) == first, "another slot resumes the same greedy tokens");
+        dst.kv_trim(0);
+        check(!s.can_copy_cells_from(dst, at), "a trimmed source cannot supply cells");
+    }
     need(s.restore_cells(cells, at), "restore_cells");
     std::vector<core::ConversationKv> again;
     need(s.save_cells(again, at), "save_cells after restore");

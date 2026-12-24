@@ -215,6 +215,9 @@ public:
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
     bool disk_identity_extra(std::string& out) const override;
+    bool copies_cells() const override { return prompt_checkpoint_rows() > 0 && reuses_restored_cells(); }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     bool reuses_restored_cells() const override;
     size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
     model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
