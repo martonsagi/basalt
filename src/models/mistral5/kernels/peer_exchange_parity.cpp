@@ -264,6 +264,14 @@ void test_peer_return() {
         unsigned long long* last = zeros<unsigned long long>(1);
         unsigned* arrive = zeros<unsigned>(1);
         Plan plan;
+        const auto clear_return = [&] {
+            cudaSetDevice(0);
+            cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
+            cudaMemset(done, 0, 8);
+            // The peer's stream does not wait for the main card's clears before publishing rows and the flag.
+            expect(cudaStreamSynchronize(nullptr) == cudaSuccess, "peer return: clear the destination before the peer writes");
+            cudaSetDevice(1);
+        };
         int bad_rows = 0, bad_kept = 0, bad_flag = 0, trials = 0;
         unsigned long long count = 0;
         for (const int rows : {1, 3, 8, 17, 64}) {
@@ -281,10 +289,7 @@ void test_peer_return() {
                     const std::vector<int32_t> picked = plan.entries_h(entries);
                     std::vector<char> in(pairs, 0);
                     for (const int32_t p : picked) in[(size_t) p] = 1;
-                    cudaSetDevice(0);
-                    cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
-                    cudaMemset(done, 0, 8);
-                    cudaSetDevice(1);
+                    clear_return();
                     ++count;
                     cudaMemcpy(last, &count, 8, cudaMemcpyHostToDevice);
                     PeerChain c;
@@ -333,10 +338,7 @@ void test_peer_return() {
             const int32_t odd[3] = {5, 85, kPeerPairs - 1};
             cudaMemcpy(plan.dst, odd, sizeof odd, cudaMemcpyHostToDevice);
             const std::vector<float> oh = host(out, (size_t) kPeerPairs * width);
-            cudaSetDevice(0);
-            cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
-            cudaMemset(done, 0, 8);
-            cudaSetDevice(1);
+            clear_return();
             ++count;
             cudaMemcpy(last, &count, 8, cudaMemcpyHostToDevice);
             PeerChain c;
