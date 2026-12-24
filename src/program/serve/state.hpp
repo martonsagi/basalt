@@ -468,12 +468,18 @@ public:
                           size_t generated, int rows, int64_t pos, int64_t room, int32_t* out,
                           const basalt::kernels::SamplerParams& sampling) const {
         const int limit = session.window_limit(pos);
+        const int sampled = session.sampled_series_rows(sampling);
+        if (sampled > basalt::spec::DraftPolicy::kMaxT) {
+            const int next = basalt::spec::SuffixDrafter::series_rows(sampled, session.max_window(), rows,
+                                                                     limit > 0 ? std::min<int64_t>(limit, room) : room);
+            return next > 1 && series_window(index, generated, next, out, nullptr, 0, true) == next - 1;
+        }
         if (limit > 0 && limit < rows) {
             if (!session.skip_draft_for_series(limit)) return false;
             rows = limit;
         }
         if (room < rows) return false;
-        const bool decimal_pieces = session.greedy_series_pieces(sampling) || session.sampled_series_rows(sampling) == rows;
+        const bool decimal_pieces = session.greedy_series_pieces(sampling) || sampled == rows;
         return series_window(index, generated, rows, out, nullptr, 0, decimal_pieces) == rows - 1;
     }
     std::mutex gent_mu{};

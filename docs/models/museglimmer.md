@@ -144,12 +144,12 @@ or finishes. An ongoing decoder continues with its usual turns.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with the NVFP4 pack, or on two in tensor mode, a lone active request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass, including on
-`--max-running > 1` servers when no other slot is active (multi-slot rounds keep the 16-row per-slot window). These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. A greedy copy is that wide from
-its start; a sampled one, or one under a grammar, keeps the regular window until a whole window came out as proposed.
+so greedy output is the target's token for token. With NVFP4 on one card or two in tensor mode, a lone
+active request can check up to 32 rows of repeated text or 64 rows of a series. This also applies when
+the server has multiple slots. The copies fit within the KV pages a regular 16-row block would need.
+A full series match can skip the next DFlash pass if the CPU fills the next window. Sampled requests
+can continue a wide match with 32 or 16 rows near a page boundary. Ordinary sampled and grammar-constrained
+copies keep the regular window until the target accepts one whole copy.
 
 ### Replaying a seed
 
@@ -162,7 +162,7 @@ To replay an older seed, open **Config** with the preset loaded and click **shar
 Review the model entry (`"shared-draws": "off"`), save and restart the server. You can also use `--shared-draws off` on the command line. The loaded preset reports `shared_draws` in `/v1/status`. Set `"on"` or remove the override to restore the default. Greedy requests, other top-k
 values, split mode and plain decoding use the original sampler throughout.
 
-With NVFP4 tensor weights and `spec` 16, `series-draft` defaults to `on`. A lone greedy request can advance counters split across tokens. With sampled `top_k` 64 the CPU can also propose full records and numbered lists. A lone stream can also copy fields from prompt rows into a repeated output format, for example when reordering columns for CSV or JSON. Two sampled series can each use 32 rows when both proposals fill their windows within the normal KV page budget. Mixed traffic keeps the ordinary per-slot limit. The target checks every token and tool calls keep their grammar.
+With NVFP4 tensor weights and `spec` 16, `series-draft` defaults to `on`. The CPU can follow counters such as 999 to 1000 even when the number of tokens changes. At sampled `top_k` 64 a lone stream can also copy fields from prompt rows into CSV or JSON. Two sampled series may each use 32 rows. They skip a DFlash pass together only after both windows match and both continuations fit. Mixed rounds keep their ordinary widths. The target checks every token and tool calls keep their grammar.
 To restore ordinary lookup, click **series-draft = on → off** in **Config**, save and restart, or use `--series-draft off`. Check `series_draft` in `/v1/status` after loading. This switch is independent of `shared-draws`.
 
 For long text edits, `prompt-checkpoints` defaults to `on` in multi-slot tensor mode with NVFP4 KV and prompt caching. It keeps up to four checkpoints on 2,048-token boundaries, including one near the end. When another active slot holds a matching checkpoint, the new slot can copy the prefix on both GPUs and resume from its own copy. Fresh reads can take longer and parked conversations use more RAM. To keep only the usual checkpoints, switch **prompt-checkpoints** off in **Config**, save and restart. Check `prompt_checkpoints` in `/v1/status`.

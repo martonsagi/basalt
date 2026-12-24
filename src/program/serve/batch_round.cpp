@@ -753,6 +753,23 @@ bool Runtime::batch_round() {
             if (!wins[i].reading) round_tokens += wins[i].kept;
             if (wins[i].fin != nullptr) ++round_fin;
         }
+        // The pair borrows rows together. Drop the next neural pass only when
+        // both complete series still fit, so a mixed round keeps both drafts.
+        if (n_act == 2 && group.size() == 2) {
+            const auto continues = [&](size_t i) {
+                const auto& w = wins[i];
+                const int b = act[i];
+                auto& sl = bs[(size_t) b];
+                auto& session = slot_session(b);
+                const auto& sp = slot_sampling[(size_t) b];
+                return w.want && w.from_sfx && !w.match && sl.sfx && w.kept == w.T && w.T > session.max_window() &&
+                       w.T == session.sampled_series_rows(sp) && session.skip_draft_for_series(w.T) &&
+                       (!sl.guard || !sl.guard->on()) &&
+                       series_continues(session, *sl.sfx, (size_t) sl.produced, w.T, sl.p,
+                                        std::min<int64_t>(slot_context(b) - sl.p, sl.max_new - sl.produced), sl.sbuf.data(), sp);
+            };
+            if (continues(group[0]) && continues(group[1])) wins[group[0]].want = wins[group[1]].want = 0;
+        }
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);

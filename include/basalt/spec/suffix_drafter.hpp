@@ -38,6 +38,15 @@ public:
         return room < lookup ? (int) room : lookup;
     }
     static constexpr int kPolicyRows = 32;   ///< DraftPolicy::kMaxT
+    /// A sampled series may continue in a smaller window near a KV page boundary.
+    /// Require a full preceding wide copy before replacing a neural-sized block.
+    /// Pairs only borrow their negotiated width, so mixed rounds keep their drafts.
+    static constexpr int series_rows(int requested, int neural, int copied, int64_t room) {
+        if (requested <= room) return requested;
+        if (requested <= kPolicyRows || copied < kPolicyRows) return 0;
+        if (room >= kPolicyRows) return kPolicyRows;
+        return room >= neural ? neural : 0;
+    }
     /// The window for a copy of `k` proposals the policy gave `t` rows: the lookup's whole width, once a copy as wide as the
     /// policy goes was taken to its end and the proposals fill it.
     static constexpr int copy_rows(int t, int k, int lookup, int copied) {

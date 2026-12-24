@@ -65,11 +65,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > lookup && extra <= available ? extra : lookup;
         const int sampled = s.sampled_series_rows(sp);
-        const int wide = sampled <= available && sampled <= s.max_lookup_window() ? sampled : 0;
-        const size_t capacity = (size_t) std::max(rows, wide);
+        const int wide = basalt::spec::SuffixDrafter::series_rows(sampled, s.max_window(), copied,
+                                                                  std::min<int64_t>(available, s.max_lookup_window()));
+        const size_t capacity = (size_t) std::max(rows, sampled);
         if (capacity > sl.sbuf.size()) sl.sbuf.resize(capacity);
         int series = 0;
-        if (wide > most)
+        if (wide >= most && wide > 1)
             series = sampled_series_window(*sl.sfx, (size_t) sl.produced, wide, sl.sbuf.data(), sl.dr, sl.n_dr, sl.guard.get(),
                                            lone_round && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty());
         if (!series && rows > most) {

@@ -15,6 +15,12 @@ void check(bool ok, const char* what) {
 }
 
 void unit_tests() {
+    check(SuffixDrafter::series_rows(64, 16, 0, 64) == 64 && SuffixDrafter::series_rows(64, 16, 0, 63) == 0 &&
+          SuffixDrafter::series_rows(64, 16, 16, 31) == 0 && SuffixDrafter::series_rows(64, 16, 32, 63) == 32 &&
+          SuffixDrafter::series_rows(64, 16, 64, 16) == 16 && SuffixDrafter::series_rows(64, 16, 64, 15) == 0,
+          "only a complete wide copy can continue in a narrower sampled window");
+    check(SuffixDrafter::series_rows(32, 16, 32, 31) == 0 && SuffixDrafter::series_rows(32, 16, 32, 64) == 32 &&
+          SuffixDrafter::series_rows(0, 16, 64, 64) == 0, "a pair needs its full share and disabled series stay off");
     {   // One byte per token. The latest four line breaks delimit three complete rows and a partial row.
         const std::string input = "42 Ada\n13 Roe\n91 Ted\n54 Kay\n87 Zoe\n35 Ben\n67 Gus\n92 Pat\n";
         const std::string reply = "name,unit\nAda,42\nRoe,13\nTed,91\n";
@@ -147,6 +153,42 @@ void unit_tests() {
         check(!d.propose_series(23, 63, out, bytes, piece, true), "multi-piece counters stay within this generation");
         d.append(17);
         check(!d.propose_series(d.size(), 63, out, bytes, piece, true), "an unexpected field breaks the series");
+    }
+    {   // Two counters cross 1000 in opposite directions, on different rows.
+        std::vector<std::string> vocab;
+        for (int i = 0; i < 1000; ++i) vocab.push_back(std::to_string(i));
+        vocab.insert(vocab.end(), {"[", ",", "]", "\n"});
+        const auto bytes = [&](int32_t id) {
+            return (size_t) id < vocab.size() ? std::string_view(vocab[(size_t) id]) : std::string_view{};
+        };
+        bool missing = false;
+        const auto piece = [&](std::string_view s) {
+            if (s.empty() || s.size() > 3 || (missing && s == "0")) return -1;
+            int id = 0;
+            for (char c : s) id = 10 * id + c - '0';
+            return id;
+        };
+        SuffixDrafter d;
+        for (int i = 0; i < 6; ++i) {
+            const int32_t row[] = {1000, 994 + i, 1001, 100, 6 - i, 1002, 1003};
+            d.append(row, 7);
+        }
+        const int32_t want[] = {1000, 100, 0, 1001, 100, 0, 1002, 1003, 1000, 100, 1, 1001, 999, 1002, 1003};
+        int32_t out[65] = {};
+        check(d.propose_series(d.size(), 15, out, bytes, piece, true) == 15 &&
+              std::memcmp(out, want, sizeof want) == 0, "a growing and shrinking counter keep their column alignment");
+        out[10] = -1;
+        check(d.propose_series(d.size(), 10, out, bytes, piece, true) == 10 && out[10] == -1 &&
+              std::memcmp(out, want, 10 * sizeof(int32_t)) == 0, "the last counter stops exactly at the row budget");
+        missing = true;
+        check(!d.propose_series(d.size(), 15, out, bytes, piece, true), "missing decimal pieces cannot enter a window");
+        missing = false;
+        d.append(want, 15);
+        check(d.propose_series(d.size(), 15, out, bytes, piece, true) == 15 &&
+              out[1] == 100 && out[2] == 2 && out[4] == 998, "match a stride spanning both changes in token count");
+        d.append(1004);
+        d.append(want, 15);
+        check(!d.propose_series(d.size(), 15, out, bytes, piece, true), "a control token breaks the grouped history");
     }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;

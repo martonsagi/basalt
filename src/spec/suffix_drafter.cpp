@@ -279,24 +279,60 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<int32_t(std::string_view)>& piece, bool decimal_pieces) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
     constexpr int max_cycle = 4;
-    const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
+    int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
     if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
     const int32_t* end = hist_.data() + hist_.size();
     if (bytes(end[-1]).empty()) return 0;
-    auto number = [&](int32_t token, uint32_t& value) {
-        const std::string_view s = bytes(token);
-        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
-        const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
-        return r.ec == std::errc{} && r.ptr == s.data() + s.size();
-    };
-    // A counter can span several decimal pieces. Advance the complete number, then reuse the
-    // observed piece widths so a carry or borrow can cross a token boundary.
     const auto decimal = [&](int32_t token) {
         const auto text = bytes(token);
         if (text.empty() || text.size() > (decimal_pieces ? 9u : 1u)) return std::string_view{};
         for (char c : text) if (c < '0' || c > '9') return std::string_view{};
         return text;
     };
+    // A counter gaining a digit can change the token stride for every following
+    // column. Match complete decimal runs as one column. Negative values are
+    // local to the scan (-2 - value), never token IDs. At a cut inside a
+    // number keep the token alignment and use the partial-counter rule below.
+    int32_t compact[max_stride * 2 * max_cycle];
+    const bool grouped = decimal_pieces && decimal(end[-1]).empty();
+    if (grouped) {
+        int count = 0;
+        for (const int32_t* p = end - n; p < end; ) {
+            const int32_t* start = p;
+            int value = 0, width = 0;
+            while (p < end) {
+                const auto part = decimal(*p);
+                if (part.empty()) break;
+                for (char c : part) {
+                    if (width < 9) value = value * 10 + (c - '0');
+                    ++width;
+                }
+                ++p;
+            }
+            if (!width) {
+                if (*p < 0 || bytes(*p).empty()) count = 0;
+                else compact[count++] = *p;
+                ++p;
+            } else if (width > 9 || (width > 1 && decimal(*start).front() == '0')) {
+                while (start < p) compact[count++] = *start++;
+            } else compact[count++] = -2 - value;
+        }
+        end = compact + count;
+        n = count;
+    }
+    auto number = [&](int32_t token, uint32_t& value) {
+        if (grouped) {
+            if (token >= -1) return false;
+            value = (uint32_t) (-2 - token);
+            return true;
+        }
+        const std::string_view s = bytes(token);
+        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
+        const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
+        return r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    // With token-aligned history, advance the complete number and reuse the
+    // observed piece widths so a carry or borrow can cross a token boundary.
     auto digit_run = [&](const int32_t* col, int stride, int k) {
         if (decimal(*col).empty()) return 0;
         const int32_t* first = col;
@@ -357,12 +393,13 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         // the tail invalidates that stride even while the older blocks still agree.
         if (end[-1] != end[-1 - stride] && end[-2] != end[-2 - stride]) continue;
         int k = 0;
-        for (; k < cap; ++k) {
-            const int32_t* col = end - stride + k % stride;
+        for (int field = 0; k < cap; ++field) {
+            const int32_t* col = end - stride + field % stride;
             int32_t id = -1;
-            const int digits = digit_run(col, stride, k);
+            const int digits = grouped ? 0 : digit_run(col, stride, field);
             if (digits > 0) {
-                k += digits - 1;
+                k += digits;
+                field += digits - 1;
                 continue;
             }
             // Require two full repetitions of a cycle (three observations for a constant).
@@ -372,23 +409,41 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                 int j = cycle;
                 while (j < count && col[-j * stride] == col[(cycle - j) * stride]) ++j;
                 if (j == count) {
-                    id = col[(k / stride % cycle + 1 - cycle) * stride];
+                    id = col[(field / stride % cycle + 1 - cycle) * stride];
                     break;
                 }
             }
-            if (id < 0) {
+            if (id == -1) {
                 uint32_t a, b, c;
                 if (!number(col[0], a) || !number(col[-stride], b) || !number(col[-2 * stride], c)) break;
                 const int64_t step = (int64_t) a - b;
                 if (step != (int64_t) b - c) break;
-                const int64_t next = a + step * (1 + k / stride);
-                if (next < 0 || next > UINT32_MAX) break;
-                char digits[10];
-                const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
-                id = piece({digits, (size_t) (r.ptr - digits)});
+                const int64_t next = a + step * (1 + field / stride);
+                if (next < 0 || next > (grouped ? 999999999u : UINT32_MAX)) break;
+                if (grouped) id = -2 - (int32_t) next;
+                else {
+                    char digits[10];
+                    const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
+                    id = piece({digits, (size_t) (r.ptr - digits)});
+                }
+            }
+            if (grouped && id < -1) {
+                // Expand from the left with ordinary vocabulary pieces. A field
+                // can now consume a different number of rows than its predecessor.
+                char digits[9];
+                const auto r = std::to_chars(digits, digits + sizeof digits, -2 - id);
+                std::string_view rest(digits, (size_t) (r.ptr - digits));
+                while (!rest.empty() && k < cap) {
+                    size_t take = rest.size();
+                    while (take && (id = piece(rest.substr(0, take))) < 0) --take;
+                    if (!take || bytes(id) != rest.substr(0, take)) return k >= LONG_ORDER ? k : 0;
+                    out[k++] = id;
+                    rest.remove_prefix(take);
+                }
+                continue;
             }
             if (id < 0 || bytes(id).empty()) break;
-            out[k] = id;
+            out[k++] = id;
         }
         if (k >= LONG_ORDER) return k;
     }
