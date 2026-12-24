@@ -20,8 +20,12 @@ even with a fixed seed. These are throughput measurements on fixed inputs. They 
 
 ### Hardware and settings
 
-All tests used **two RTX 5060 Ti 16 GB GPUs** in order 0,1 with **180 W driver limits per card**
-and the existing undervolt. Linux, NVIDIA driver 610.57.04, CUDA 13.3. All dense weights fit on the GPUs.
+All tests used **two RTX 5060 Ti 16 GB GPUs** in order 0,1, both **undervolted for roughly 150 W peak draw per card**.
+The NVIDIA driver still reported the default 180 W power limit on each GPU. We sampled `power.draw` every 500 ms
+during the split and TP2 comparison. The highest native benchmark readings were 155.25 W on GPU 0 and 140.09 W
+on GPU 1. The writing test peaked at 113.84 W and 94.88 W respectively.
+
+The system ran Linux with NVIDIA driver 610.57.04 and CUDA 13.3. All dense weights fit on the GPUs.
 The same [NVFP4 model pack](models/museglimmer.md#pack) ran with NVFP4 KV, DFlash 2 at `--spec 16`, vision enabled,
 four slots and a 1,048,576-token limit per request. The slots share a KV pool.
 

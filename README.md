@@ -24,7 +24,10 @@ The first token on a fresh 128K prompt arrived in **36.7 seconds**, down from 83
 
 The same machine ran [v8.11](https://github.com/martonsagi/basalt-p2p/commit/6bdfa55a587f0990804685a9c8b309c5264cb062)
 and the [headroom checkpoint](https://github.com/martonsagi/basalt-p2p/tree/checkpoint-glimmer-tp-headroom-20261224)
-twice each, with the same NVFP4 pack, high reasoning effort, undervolt and **180 W driver limit per GPU**.
+twice each with the same NVFP4 pack and high reasoning effort.
+Both GPUs were **undervolted for roughly 150 W peak draw per card**.
+See the [power readings and driver limit](docs/basalt-p2p-benchmarks.md#hardware-and-settings).
+
 Both builds had peer access. The gains include changes to GPU placement, the engine and speculative decoding.
 Output counts include reasoning. All 20 prefill tests started with zero cached tokens.
 
