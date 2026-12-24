@@ -307,7 +307,7 @@ public:
             hook();
             const int64_t pos = p + T;
             if (runtime_.series_continues(rt_.session(), *rt_.sfx, (size_t) produced_n, T, pos,
-                                          std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
+                                          std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data(), req_sp))
                 return true;
         }
         const int n = drafts_ahead(T - e0, max_window());   // forced prompt rows are not drafts the window used

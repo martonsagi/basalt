@@ -55,6 +55,20 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
     }
     check(s.draft_on_admission(), "the solo session can seed its first slot window");
     check(s.max_lookup_window() == 64 && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
+    kernels::SamplerParams sp;
+    sp.greedy = false;
+    sp.temperature = 1.f;
+    sp.top_k = 64;
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
+    check(s.sampled_series_rows(sp) == (tensor ? 64 : 0), "only a tensor session offers early sampled series");
+    sp.top_k = 20;
+    check(!s.sampled_series_rows(sp), "other top-k settings keep ordinary lookup");
+    sp.top_k = 64;
+    sp.greedy = true;
+    check(!s.sampled_series_rows(sp), "greedy keeps ordinary lookup");
+    sp.greedy = false;
+    sp.temperature = 0.f;
+    check(!s.sampled_series_rows(sp), "zero temperature keeps ordinary lookup");
     check(!s.skip_draft_for_series(16) && !s.skip_draft_for_series(31) && s.skip_draft_for_series(32) &&
           !s.skip_draft_for_series(63) && s.skip_draft_for_series(64),
           "only a full wide series can replace a draft pass");

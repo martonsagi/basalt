@@ -2,7 +2,7 @@
 #p-cfg { --gw: 6ch; display: flex; flex-direction: column; width: min(760px, 100%); max-height: calc(65 * var(--vh)); padding: 4px 18px 0; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; outline: none; box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
 #p-cfg.none { width: min(520px, 100%); padding-bottom: 4px; }
 #p-cfg.none .cec, #p-cfg.none .cfo { display: none; }
-#p-cfg .ceh { flex: none; display: flex; align-items: center; gap: 10px; min-height: 46px; }
+#p-cfg .ceh { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 46px; }
 #p-cfg .cef { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 var(--fs-body)/1.4 var(--font-mono); color: var(--fg); }
 #p-cfg .cew { flex: 1; min-width: 0; font: 400 var(--fs-body)/1.35 var(--font-sans); color: var(--fg-3); }
 #p-cfg .ceb { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 4px; color: var(--fg-3); }

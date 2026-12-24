@@ -939,13 +939,14 @@ class Startup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
 
-    def test_shared_draws_uses_explicit_modes(self):
+    def test_draft_settings_use_explicit_modes(self):
         from serve.config import engine_words
-        for mode in ("on", "off"):
-            self.assertEqual(engine_words("shared-draws", mode), ["--shared-draws", mode])
-        for bad in (False, True, 0, "disabled", ["off"]):
-            with self.assertRaisesRegex(ValueError, "shared-draws"):
-                engine_words("shared-draws", bad)
+        for key in ("shared-draws", "series-draft"):
+            for mode in ("on", "off"):
+                self.assertEqual(engine_words(key, mode), ["--" + key, mode])
+            for bad in (False, True, 0, "disabled", ["off"]):
+                with self.assertRaisesRegex(ValueError, key):
+                    engine_words(key, bad)
 
     def test_peer_reserve_mib_list_and_scalar(self):
         from serve.config import engine_words

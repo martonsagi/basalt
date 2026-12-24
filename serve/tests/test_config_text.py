@@ -50,16 +50,17 @@ class Text(unittest.TestCase):
         self.assertEqual(got["revision"], self.read()["revision"])
         return got
 
-    def test_shared_draws_preview_and_rollback(self):
-        for value in ("off", "on"):
-            version = self.read()["revision"]
-            preview = self.tab.preview("a", {"shared-draws": value}, False, True)
-            self.assertEqual(preview["revision"], version)
-            self.assertEqual(self.read()["revision"], version)
-            self.tab.save(preview["text"], version, True)
-            raw = json.loads(bare(self.path.read_text()))
-            self.assertEqual(raw["models"][0]["shared-draws"], value)
-            self.assertNotIn("shared-draws", raw["engine"])
+    def test_draft_settings_preview_and_rollback(self):
+        for key in ("shared-draws", "series-draft"):
+            for value in ("off", "on"):
+                version = self.read()["revision"]
+                preview = self.tab.preview("a", {key: value}, False, True)
+                self.assertEqual(preview["revision"], version)
+                self.assertEqual(self.read()["revision"], version)
+                self.tab.save(preview["text"], version, True)
+                raw = json.loads(bare(self.path.read_text()))
+                self.assertEqual(raw["models"][0][key], value)
+                self.assertNotIn(key, raw["engine"])
 
     def test_problems_by_line(self):
         self.assertEqual(self.problems("8080", "8081"), [])

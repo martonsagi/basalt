@@ -276,7 +276,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
 // integer steps. Stop at the first unknown piece, including a tokenizer boundary.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
-                                  const std::function<int32_t(std::string_view)>& piece) const {
+                                  const std::function<int32_t(std::string_view)>& piece, bool decimal_pieces) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
     constexpr int max_cycle = 4;
     const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
@@ -289,44 +289,62 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
         const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
         return r.ec == std::errc{} && r.ptr == s.data() + s.size();
     };
-    // Some tokenizers split every decimal digit. Advance a fixed-width counter
-    // as one number so a carry can change a previously constant column.
-    auto digit = [&](int32_t token) {
-        const std::string_view s = bytes(token);
-        return s.size() == 1 && s[0] >= '0' && s[0] <= '9' ? s[0] - '0' : -1;
+    // A counter can span several decimal pieces. Advance the complete number, then reuse the
+    // observed piece widths so a carry or borrow can cross a token boundary.
+    const auto decimal = [&](int32_t token) {
+        const auto text = bytes(token);
+        if (text.empty() || text.size() > (decimal_pieces ? 9u : 1u)) return std::string_view{};
+        for (char c : text) if (c < '0' || c > '9') return std::string_view{};
+        return text;
     };
     auto digit_run = [&](const int32_t* col, int stride, int k) {
-        if (digit(*col) < 0) return 0;
+        if (decimal(*col).empty()) return 0;
         const int32_t* first = col;
         const int32_t* last = col + 1;
-        while (first - 2 * stride > end - n && digit(first[-1]) >= 0) --first;
-        while (last < end && digit(*last) >= 0) ++last;
-        const int width = (int) (last - first);
-        if (width < 2 || width > 9 || last == end || first - 2 * stride == end - n) return 0;
+        while (first - (end - n) > 2 * stride && !decimal(first[-1]).empty()) --first;
+        while (last < end && !decimal(*last).empty()) ++last;
+        // A window can end inside the number. Use the preceding three complete
+        // samples and advance one extra step when drafting across that boundary.
+        const bool partial = last == end;
+        if (partial) {
+            if (!decimal_pieces || first - (end - n) <= 3 * stride) return 0;
+            col -= stride;
+            first -= stride;
+            last = col + 1;
+            while (last < end && !decimal(*last).empty()) ++last;
+        }
+        const int count = (int) (last - first);
+        if (count < 2 || count > 9 || (decimal_pieces && count >= stride) || last == end || first - (end - n) <= 2 * stride) return 0;
+        int offset[10] = {};
+        for (int i = 0; i < count; ++i) offset[i + 1] = offset[i] + (int) decimal(first[i]).size();
+        const int width = offset[count];
+        if (width > 9) return 0;
         int value[3] = {};
         for (int row = 0; row < 3; ++row) {
             const int32_t* r = first - row * stride;
-            if (digit(r[-1]) >= 0 || digit(r[width]) >= 0) return 0;
-            for (int i = 0; i < width; ++i) {
-                const int d = digit(r[i]);
-                if (d < 0 || (i == 0 && d == 0)) return 0;
-                value[row] = 10 * value[row] + d;
+            if (!decimal(r[-1]).empty() || !decimal(r[count]).empty()) return 0;
+            for (int i = 0; i < count; ++i) {
+                const auto part = decimal(r[i]);
+                if (part.empty() || (int) part.size() != offset[i + 1] - offset[i] || (i == 0 && part.front() == '0')) return 0;
+                for (char c : part) value[row] = 10 * value[row] + (c - '0');
             }
         }
         const int64_t step = value[0] - value[1];
         if (step != value[1] - value[2]) return 0;
-        const int64_t next = value[0] + step * (1 + k / stride);
+        const int64_t next = value[0] + step * (1 + partial + k / stride);
         if (next < 0 || next > 999999999) return 0;
         char digits[9];
-        const auto r = std::to_chars(digits, digits + sizeof digits, next);
-        if (r.ptr - digits != width) return 0;
-        const int count = std::min(cap - k, (int) (last - col));
-        for (int i = 0; i < count; ++i) {
-            const int32_t id = piece({digits + (col - first) + i, 1});
-            if (id < 0) return 0;
-            out[k + i] = id;
+        const auto result = std::to_chars(digits, digits + sizeof digits, next);
+        if (result.ec != std::errc{} || result.ptr - digits != width) return 0;
+        const int take = std::min(cap - k, (int) (last - col));
+        int32_t ids[9];
+        for (int i = 0; i < take; ++i) {
+            const int j = (int) (col - first) + i;
+            ids[i] = piece({digits + offset[j], (size_t) (offset[j + 1] - offset[j])});
+            if (ids[i] < 0) return 0;
         }
-        return count;
+        std::copy_n(ids, take, out + k);
+        return take;
     };
     for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
         int changes = 0;

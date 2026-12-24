@@ -63,10 +63,18 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > lookup && extra <= available ? extra : lookup;
-        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
-        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
-        // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
-        if (rows > lookup && series + 1 != rows) series = 0;
+        const int sampled = lone_round ? s.sampled_series_rows(sp) : 0;
+        const int wide = sampled <= available && sampled <= s.max_lookup_window() ? sampled : 0;
+        const size_t capacity = (size_t) std::max(rows, wide);
+        if (capacity > sl.sbuf.size()) sl.sbuf.resize(capacity);
+        int series = 0;
+        if (wide > most)
+            series = sampled_series_window(*sl.sfx, (size_t) sl.produced, wide, sl.sbuf.data(), sl.dr, sl.n_dr, sl.guard.get());
+        if (!series && rows > most) {
+            series = series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr);
+            // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
+            if (rows > lookup && series + 1 != rows) series = 0;
+        }
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -336,7 +344,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.sfx_skip_k = k;
         } else if (w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
                    series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
-                                    std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data())) {
+                                    std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data(), slot_sampling[(size_t) b])) {
             w.want = 0;
         }
     }

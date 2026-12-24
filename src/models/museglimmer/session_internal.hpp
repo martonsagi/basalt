@@ -167,6 +167,10 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    int sampled_series_rows(const bk::SamplerParams& sp) const override {
+        return m_.flags().series_draft && m_.supports_series_draft() && !sp.greedy && sp.temperature > 0.f &&
+               sp.top_k == 64 ? kLookupRows : 0;
+    }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();

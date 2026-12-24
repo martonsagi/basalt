@@ -61,6 +61,32 @@ void unit_tests() {
         check(n == 15 && std::memcmp(out, want, sizeof want) == 0 && out[15] == 0,
               "series carries across adjacent digit tokens and stops within the budget");
     }
+    {   // A tokenizer groups decimal digits from the left. Cross a carry and a borrow in separate fields.
+        const std::string_view tokens[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "199", "200", "[", ",", "]", "x", "y", "z"};
+        const auto bytes = [&](int32_t id) { return tokens[id]; };
+        const auto piece = [&](std::string_view s) {
+            for (int i = 0; i < 12; ++i) if (tokens[i] == s) return i;
+            return -1;
+        };
+        SuffixDrafter d;
+        for (int i = 0; i < 4; ++i) {
+            const int32_t row[] = {12, 10, 6 + i, 13, 11, 3 - i, 14, 15, 16, 17};
+            d.append(row, 10);
+        }
+        int32_t out[65] = {};
+        const int32_t want[] = {12, 11, 0, 13, 10, 9, 14, 15, 16, 17, 12, 11, 1, 13, 10, 8};
+        const int legacy = d.propose_series(d.size(), 16, out, bytes, piece);
+        check(legacy < 16 || std::memcmp(out, want, sizeof want) != 0, "ordinary lookup leaves decimal pieces separate");
+        check(d.propose_series(d.size(), 16, out, bytes, piece, true) == 16 &&
+              std::memcmp(out, want, sizeof want) == 0, "series advances a full number across unequal token widths");
+        d.append(want, 2);
+        out[14] = -1;
+        check(d.propose_series(d.size(), 14, out, bytes, piece, true) == 14 && out[14] == -1 &&
+              std::memcmp(out, want + 2, 14 * sizeof(int32_t)) == 0, "a partial final counter uses the three complete samples");
+        check(!d.propose_series(23, 63, out, bytes, piece, true), "multi-piece counters stay within this generation");
+        d.append(17);
+        check(!d.propose_series(d.size(), 63, out, bytes, piece, true), "an unexpected field breaks the series");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

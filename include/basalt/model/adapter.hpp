@@ -114,6 +114,7 @@ struct LoadRequest {
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
+    bool series_draft = true;         ///< allow early series proposals during sampling
     bool shared_draws = true;         ///< share per-token randomness between the target and the draft tree
     bool draft = false;               ///< run the drafter the pack carries, if any
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
@@ -342,9 +343,11 @@ public:
     struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
     /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
     virtual int solo_series_rows(const SeriesHistory&) const { return 0; }
+    /// Width to try for a complete sampled series before a successful copy. Zero retains ordinary lookup.
+    virtual int sampled_series_rows(const kernels::SamplerParams&) const { return 0; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
-    /// Whether a fully verified greedy series of this width can save the next neural draft pass.
+    /// Whether a fully verified series of this width can save the next neural draft pass.
     /// The caller also checks that the next proposal fills another window within the session's limits.
     virtual bool skip_draft_for_series(int rows) const { (void) rows; return false; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;

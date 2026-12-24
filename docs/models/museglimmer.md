@@ -163,6 +163,9 @@ Review the model entry (`"shared-draws": "off"`), save and restart the server. Y
 in `/v1/status`. Set `"on"` or remove the override to restore the default. Greedy requests, other top-k
 values, split mode and plain decoding use the original sampler throughout.
 
+With the same tensor, draft and sampling settings, `series-draft` also defaults to `on`. A lone request can use the CPU to predict repeated records and numbered lists. The target checks every token and tool calls keep their grammar.
+To restore ordinary lookup, click **series-draft = on → off** in **Config**, save and restart, or use `--series-draft off`. Check `series_draft` in `/v1/status` after loading. This switch is independent of `shared-draws`.
+
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and

@@ -19,8 +19,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 - **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
-A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
-`models` lists the models; `engine` applies to every model that takes it; `server` is shared:
+A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line. `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
 
 ```json
 { "version": 2, "models": [{ "model": "model.basalt", "kv": "int8" }],
@@ -44,8 +43,7 @@ A config file is one JSON object. Outside a quoted string, `//` starts a comment
 
 ## Automatic settings
 
-When left out, the engine picks `peer-exclusive`, `resident` (`resident-budget-gib`), `pool-affinity` and `pool-workers`. A given value
-always wins. It prints one `[server] auto` line, where `ram-experts` is the `resident` amount (the experts held in RAM, not the whole model):
+When left out, the engine picks `peer-exclusive`, `resident` (`resident-budget-gib`), `pool-affinity` and `pool-workers`. A given value always wins. It prints one `[server] auto` line, where `ram-experts` is the `resident` amount (the experts held in RAM, not the whole model):
 
 | Setting | Rule |
 | --- | --- |
@@ -54,13 +52,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
 
-On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
-windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster of the
-two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that count. The
-measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count between
-the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and
-quantization;
-there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
+On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster of the two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that count. The measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count between the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and quantization; there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
 
 ## Server
 
@@ -122,16 +114,11 @@ Command line `--name`; the Where column says which config block takes it.
 
 ### JSON Schema patterns
 
-The grammar converter supports a subset of regular expressions. For example, use `^[0-9]+$` for
-ASCII digits. If the converter encounters an unsupported pattern such as `^\d+$`, it accepts any
-string for that field and logs a warning once per grammar. The request can still succeed. Validate
-the result in your application if you rely on the pattern.
+The grammar converter supports a subset of regular expressions. For example, use `^[0-9]+$` for ASCII digits. If the converter encounters an unsupported pattern such as `^\d+$`, it accepts any string for that field and logs a warning once per grammar. The request can still succeed. Validate the result in your application if you rely on the pattern.
 
 ### Allowed tools in Responses requests
 
-`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
-List names and types of function or custom tools declared in the same request. For a tool in a
-namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
+`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`. List names and types of function or custom tools declared in the same request. For a tool in a namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
 
 ## Model and GPUs
 
@@ -201,6 +188,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 8 with `--suffix-draft` or 6 with `--suffix-draft 0` (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B; Inkling 2 Mini with `--suffix-draft`, 8 with `--suffix-draft 0`), 8 (ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
+| `series-draft` | entry or engine | `on`, `off` | `on` | Muse Glimmer NVFP4 tensor mode with `spec` 16 and sampled `top_k` 64. A lone request can use CPU predictions for repeated records and numbered lists. The target verifies every token. Set `off` and restart to restore normal lookup. |
 | `shared-draws` | entry or engine | `on`, `off` | `on` | Muse Glimmer NVFP4 in tensor mode with `spec` 16 and sampled `top_k` 64. The draft tree anticipates the target sampler's per-token draws. This changes the text a seed produces. Set `off` and restart the server to restore the previous sampler and tree. |
 | `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split. |
 | `draft-vocab` | entry or engine | file or `none` | Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Mistral 5 Nano: the shipped `data/draft-vocab/mistral5-mtp.txt`; Qwen4-35B-A3B: the pack's | The token list the drafter's head scores. Inkling 2 Mini and Mistral 5 Nano: a text list of ids (the DFlash 2 drafter's, the MTP block's), `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting) |
@@ -285,9 +273,7 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares. A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
@@ -307,13 +293,8 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `auto`, `concise`, `detailed` | the item's `summary` (one `summary_text` part); no `content` | `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` / `.done`, `response.reasoning_summary_part.done` |
 | omitted, `null`, `none` | the item's `content` (one `reasoning_text` part); `summary` is `[]` | `response.reasoning_text.delta` / `.done` |
 
-The summary channel carries the raw thinking at every level: Basalt does not summarize it. Codex asks for `auto` and
-shows the thinking as its reasoning summary. Clients that read `reasoning_text`, as open-weight servers send it, omit
-`reasoning.summary`. Any other value is refused (400). A reasoning item sent back in `input` reaches the prompt once,
-from its `content`, else Basalt's own `encrypted_content`, else its `summary`.
+The summary channel carries the raw thinking at every level: Basalt does not summarize it. Codex asks for `auto` and shows the thinking as its reasoning summary. Clients that read `reasoning_text`, as open-weight servers send it, omit `reasoning.summary`. Any other value is refused (400). A reasoning item sent back in `input` reaches the prompt once, from its `content`, else Basalt's own `encrypted_content`, else its `summary`.
 
 ## Imported Responses history
 
-`/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history.
-Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable
-text is skipped. If no readable conversation remains, send the retained history or a new user message.
+`/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history. Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable text is skipped. If no readable conversation remains, send the retained history or a new user message.
