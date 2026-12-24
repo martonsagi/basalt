@@ -37,11 +37,15 @@ struct RecordedEmbed {
 
 struct FakeSession final : basalt::model::ModelSession {
     bool mixed = false;
+    bool grid = false;
     std::vector<RecordedEmbed> embeds;
     std::vector<RecordedEmbed> mixed_spans;
     int prefill_calls = 0;
     int decode_calls = 0;
 
+    bool prefill_grid_yieldable() const override { return grid; }
+    int prefill_window_rows() const override { return grid ? 32 : 0; }
+    int64_t prompt_checkpoint_rows() const override { return grid ? 128 : 0; }
     bool prefill_mixed_images() const override { return mixed; }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
@@ -387,6 +391,25 @@ int main() {
         Harness h;
         CHECK(h.run_geni(file, {1, kImagePad, kImagePad, kImagePad, 4}) == Flow::next);
         CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+    }
+
+    // 13. A picture in the outgoing conversation must not suppress the next text prompt's stride.
+    {
+        const auto sve = dir / "previous.sve";
+        write_sve(sve, {{3, 1.0f}});
+        Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
+        h.sess->grid = true;
+        h.rt->check_pool = 4;
+        CHECK(h.run_geni(sve, {1, kImagePad, kImagePad, kImagePad, 4}) == Flow::next);
+        CHECK(h.rt->live_imgs.size() == 1);
+
+        h.rt->line = "GEN 1 5";
+        for (int i = 0; i < 192; ++i) h.rt->line += ",5";
+        h.sess->prefill_calls = 0;
+        SessionRequest text(*h.rt);
+        CHECK(text.execute() == Flow::next);
+        CHECK(h.rt->req_imgs.empty());
+        CHECK(h.sess->prefill_calls == 2);   // read to the checkpoint at 128, then to the last token
     }
 
     if (g_fail) {

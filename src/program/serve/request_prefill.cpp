@@ -118,8 +118,9 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         const int64_t stride = prompt_checkpoint_rows();
         if (stride > 0 && runtime_.slot_session(0).prefill_grid_yieldable()) {
-            if (runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && !runtime_.o.reproducible && !geni &&
-                req_score < 0 && !reply_drawn() && !req_bias_present)
+            // live_imgs can still describe the outgoing slot. Restore already checked the images of any shared prefix.
+            if (runtime_.req_imgs.empty() && !geni && !runtime_.o.reproducible && req_score < 0 &&
+                !reply_drawn() && !req_bias_present)
                 stride_at = grid_stride_stops(from, last, root_at, stride, runtime_.slot_session(0).prefill_window_rows());
         } else {
             stride_at = stride_stops(from, last, root_at, stride, basalt::program::conv_cache::kStrides);
