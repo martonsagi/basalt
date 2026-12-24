@@ -18,6 +18,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
+#include "models/mistral5/prompt_peer_ping.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -48,6 +49,27 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
 }
+
+std::vector<PeerPingTarget> peer_ping_targets(const core::ExpertTier& tier, const std::vector<char>& direct,
+                                              const std::vector<cudaStream_t>& streams) {
+    const auto& peers = tier.peers();
+    const size_t n = std::min({peers.size(), direct.size(), streams.size()});
+    std::vector<PeerPingTarget> out;
+    out.reserve(n);
+    for (size_t c = 0; c < n; ++c) out.push_back({peers[c]->device(), direct[c] != 0, (void*) streams[c]});
+    return out;
+}
+
+struct CudaPeerPingOps {
+    int ok_code = (int) cudaSuccess;
+    int oom_code = (int) cudaErrorMemoryAllocation;
+    int get_device(int* dev) const { return (int) cudaGetDevice(dev); }
+    int set_device(int dev) const { return (int) cudaSetDevice(dev); }
+    int malloc_word(void** ptr) const { return (int) cudaMalloc(ptr, 4); }
+    int free_word(void* ptr) const { return (int) cudaFree(ptr); }
+    int memset_word(void* ptr, void* st) const { return (int) cudaMemsetAsync(ptr, 1, 4, (cudaStream_t) st); }
+    void clear_last_error() const { (void) cudaGetLastError(); }
+};
 
 }  // namespace
 
@@ -178,6 +200,10 @@ PromptPath::~PromptPath() {
         cudaSetDevice(peers[c]->device());
         if (bounce_.st[c]) {
             cudaStreamSynchronize(bounce_.st[c]);
+            if (c < peer_ping_.size() && peer_ping_[c]) {
+                cudaFree(peer_ping_[c]);
+                peer_ping_[c] = nullptr;
+            }
             cudaStreamDestroy(bounce_.st[c]);
         }
         for (int b = 0; b < 2; ++b)
@@ -212,6 +238,15 @@ bool PromptPath::open_bounce(std::string& err) {
                      core::peer_copy_verified(peers[c]->device(), copy_);
     basalt::log::info("basalt mistral5", "the prompt's staging copies the experts of %d of %zu second cards card to card, the others through the host",
                       (int) std::count(direct_.begin(), direct_.end(), 1), peers.size());
+    peer_ping_.clear();
+    if (ok) {
+        const PeerPingStatus ping_st =
+            alloc_peer_ping_words(peer_ping_targets(*tier, direct_, bounce_.st), peer_ping_, CudaPeerPingOps{});
+        if (!ping_st.ok) {
+            err = ping_st.err;
+            return false;
+        }
+    }
     const size_t bytes = (size_t) 2 * tier->peer_homes() * m_.stage_slot();
     if (!ok || cudaHostAlloc((void**) &bounce_.host, bytes, cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -368,7 +403,21 @@ void PromptPath::use(int s) {
     w_->io = tail ? tail_io_ : pass_io_[(size_t) s];
 }
 
+bool PromptPath::ping_direct_peers(std::string& err) {
+    core::ExpertTier* tier = m_.tier();
+    if (!tier || peer_ping_.empty() || direct_.empty() || bounce_.st.empty()) return true;
+    const PeerPingStatus st =
+        ping_peer_words(peer_ping_targets(*tier, direct_, bounce_.st), peer_ping_, CudaPeerPingOps{});
+    if (!st.ok) {
+        err = st.err;
+        return false;
+    }
+    return true;
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    if (!ping_direct_peers(err)) return false;
+    last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
@@ -704,7 +753,14 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-void PromptPath::issue(int l, int rows) {
+bool PromptPath::issue(int l, int rows, std::string& err) {
+    if (l == 0 && !peer_ping_.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_peer_ping_ >= std::chrono::milliseconds(1500)) {
+            if (!ping_direct_peers(err)) return false;
+            last_peer_ping_ = now;
+        }
+    }
     const int b = l & 1;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
@@ -780,6 +836,7 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     cudaEventRecord(copied_[b], copy_);
+    return true;
 }
 
 // The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
@@ -915,8 +972,9 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     // A kernel's first load can wait for the copy stream. Submit the dense blocks first, then
     // stage the first layer alongside their execution and the router's products.
     if (first_pending_) {
-        issue(0, rows);
-        if (g.n_moe > 1) issue(1, rows);
+        std::string err;
+        if (!issue(0, rows, err)) throw std::runtime_error(err);
+        if (g.n_moe > 1 && !issue(1, rows, err)) throw std::runtime_error(err);
         first_pending_ = false;
     }
     // The routed output is an unused FP32 row per token until the experts
@@ -996,7 +1054,10 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         throw std::runtime_error("cannot join peer prompt products");
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
-        if (l + 2 < g.n_moe) issue(l + 2, rows);
+        if (l + 2 < g.n_moe) {
+            std::string err;
+            if (!issue(l + 2, rows, err)) throw std::runtime_error(err);
+        }
     }
 }
 
