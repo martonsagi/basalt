@@ -1,17 +1,19 @@
 # Basalt P2P
 
 An unofficial [Basalt](https://github.com/jesdga95/basalt) fork for **multi-GPU inference on consumer NVIDIA Blackwell cards**.
-The focus is [Muse Glimmer 1.5 30B](docs/models/museglimmer.md) on **two 16 GB GeForce RTX 5060 Ti GPUs**.
+The development branch brings [Muse Glimmer 1.5 30B](docs/models/museglimmer.md),
+[Mistral 5 Nano](docs/models/mistral5.md) and [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) together in one build.
 This fork tunes inference while keeping the model weights unchanged.
 
-**[Build the fork](#build-and-check-the-gpu-link)** from `dev-glimmer-tp` · [Benchmark details](docs/basalt-p2p-benchmarks.md) · [Controls](#controls-and-rollback)
+**[Build the fork](#build-and-check-the-gpu-link)** from `dev-generic-tp2` · [Benchmark details](docs/basalt-p2p-benchmarks.md) · [Controls](#controls-and-rollback)
 
 ## Measured results
 
+The measurements below cover **Glimmer 1.5 30B on two 16 GB GeForce RTX 5060 Ti GPUs**.
 With two-way tensor parallelism (TP2), generating 1,200 chat tokens took **7.5 seconds**, down from 19.2.
 The first token on a fresh 128K prompt arrived in **36.7 seconds**, down from 83.9.
 
-| Single request · tokens/s | v8.11 split | Current TP2 | Speedup |
+| Single request · tokens/s | v8.11 split | Glimmer TP2 | Speedup |
 |---|---:|---:|---:|
 | Story output (HTTP) | 54.1 | **126.2** | **2.33×** |
 | Chat output | 62.6 | **159.4** | **2.55×** |
@@ -53,7 +55,7 @@ On Linux, check the [build requirements](docs/building.md#what-a-build-needs) an
 for the model. If another server already has the pack loaded, check its log before trying to start a second copy.
 
 ```sh
-git clone --branch dev-glimmer-tp https://github.com/martonsagi/basalt-p2p.git
+git clone --branch dev-generic-tp2 https://github.com/martonsagi/basalt-p2p.git
 cd basalt-p2p
 cmake --workflow --preset release
 bin/basalt doctor
