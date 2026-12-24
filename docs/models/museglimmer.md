@@ -159,12 +159,13 @@ the largest score. The draft tree uses the same random numbers for its first six
 pick. The target still decides each token. A seed can produce different text across the two modes.
 
 To replay an older seed, open **Config** with the preset loaded and click **shared-draws = on → off**.
-Review the model entry (`"shared-draws": "off"`), save and restart the server. You can also use `--shared-draws off` on the command line. The loaded preset reports `shared_draws`
-in `/v1/status`. Set `"on"` or remove the override to restore the default. Greedy requests, other top-k
+Review the model entry (`"shared-draws": "off"`), save and restart the server. You can also use `--shared-draws off` on the command line. The loaded preset reports `shared_draws` in `/v1/status`. Set `"on"` or remove the override to restore the default. Greedy requests, other top-k
 values, split mode and plain decoding use the original sampler throughout.
 
-With the same tensor, draft and sampling settings, `series-draft` also defaults to `on`. A lone request can use the CPU to predict repeated records and numbered lists. The target checks every token and tool calls keep their grammar.
+With NVFP4 tensor weights and `spec` 16, `series-draft` defaults to `on`. A lone greedy request can advance counters split across tokens. With sampled `top_k` 64 the CPU can also propose full records and numbered lists. The target checks every token and tool calls keep their grammar.
 To restore ordinary lookup, click **series-draft = on → off** in **Config**, save and restart, or use `--series-draft off`. Check `series_draft` in `/v1/status` after loading. This switch is independent of `shared-draws`.
+
+For long text edits, `prompt-checkpoints` defaults to `on` in multi-slot tensor mode with NVFP4 KV and prompt caching. It keeps up to four checkpoints on 2,048-token boundaries, including one near the end. Fresh reads can take longer and parked conversations use more RAM. To keep only the usual checkpoints, switch **prompt-checkpoints** off in **Config**, save and restart. Check `prompt_checkpoints` in `/v1/status`.
 
 ## Images and video
 

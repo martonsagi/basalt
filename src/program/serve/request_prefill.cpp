@@ -116,7 +116,14 @@ Flow Request::read_prompt() {
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
         const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
         const int64_t from = std::max(at, pictures);
-        stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
+        const int64_t stride = prompt_checkpoint_rows();
+        if (stride > 0 && runtime_.slot_session(0).prefill_grid_yieldable()) {
+            if (runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && !runtime_.o.reproducible && !geni &&
+                req_score < 0 && !reply_drawn() && !req_bias_present)
+                stride_at = grid_stride_stops(from, last, root_at, stride, runtime_.slot_session(0).prefill_window_rows());
+        } else {
+            stride_at = stride_stops(from, last, root_at, stride, basalt::program::conv_cache::kStrides);
+        }
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());

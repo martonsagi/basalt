@@ -464,7 +464,7 @@ public:
             rows = limit;
         }
         if (room < rows) return false;
-        const bool decimal_pieces = session.sampled_series_rows(sampling) == rows;
+        const bool decimal_pieces = session.greedy_series_pieces(sampling) || session.sampled_series_rows(sampling) == rows;
         return series_window(index, generated, rows, out, nullptr, 0, decimal_pieces) == rows - 1;
     }
     std::mutex gent_mu{};

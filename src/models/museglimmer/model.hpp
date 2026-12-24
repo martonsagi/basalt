@@ -133,6 +133,7 @@ public:
     bool tensor_p2p() const { return tensor_p2p_; }
     bool peer_embedding() const { return peer_embedding_; }
     bool tensor() const { return tensor_; }
+    bool supports_prompt_checkpoints() const { return tensor_ && kv_type() == KvType::N4 && sessions() > 1; }
     bool supports_series_draft() const { return tensor_ && has_drafter() && verify_rows() == kLookupRows; }
     bool supports_shared_draws() const {
         return tensor_ && has_drafter() && flags_.spec == kRows && !pack_.has_stq && !pack_.mx8;

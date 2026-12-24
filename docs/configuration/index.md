@@ -1,7 +1,6 @@
 # Configuration reference
 
-Every setting: server options, engine flags, and the sampling fields. Effects on speed and precision: [running](../running.md),
-[precision](../precision/index.md).
+For the effects of these settings, see [running](../running.md) and [precision](../precision/index.md).
 
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
@@ -188,7 +187,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 8 with `--suffix-draft` or 6 with `--suffix-draft 0` (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B; Inkling 2 Mini with `--suffix-draft`, 8 with `--suffix-draft 0`), 8 (ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
-| `series-draft` | entry or engine | `on`, `off` | `on` | Muse Glimmer NVFP4 tensor mode with `spec` 16 and sampled `top_k` 64. A lone request can use CPU predictions for repeated records and numbered lists. The target verifies every token. Set `off` and restart to restore normal lookup. |
+| `series-draft` | entry or engine | `on`, `off` | `on` | Muse Glimmer NVFP4 tensor mode with `spec` 16 and greedy decoding or sampling at `top_k` 64. A lone request can use CPU predictions for repeated records and numbered lists. The target verifies every token. Set `off` and restart to restore normal lookup. |
 | `shared-draws` | entry or engine | `on`, `off` | `on` | Muse Glimmer NVFP4 in tensor mode with `spec` 16 and sampled `top_k` 64. The draft tree anticipates the target sampler's per-token draws. This changes the text a seed produces. Set `off` and restart the server to restore the previous sampler and tree. |
 | `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split. |
 | `draft-vocab` | entry or engine | file or `none` | Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Mistral 5 Nano: the shipped `data/draft-vocab/mistral5-mtp.txt`; Qwen4-35B-A3B: the pack's | The token list the drafter's head scores. Inkling 2 Mini and Mistral 5 Nano: a text list of ids (the DFlash 2 drafter's, the MTP block's), `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting) |
@@ -233,6 +232,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | entry or engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
 | `checkpoint-pool-mib` | entry or engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
+| `prompt-checkpoints` | entry or engine | `on`, `off` | `on` | Muse Glimmer tensor mode with NVFP4 KV, multiple slots and prompt caching. Keep up to four additional checkpoints inside long text for edits and follow-up questions. This uses more host RAM and can slow fresh reads. Set `off` and restart to keep the usual turn checkpoints. |
 | `prompt-cache-every` | entry or engine | tokens | `0` (off) | Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B). Also checkpoint a long message every N tokens, its deepest four (RAM only), so the same message with another ending is read from the checkpoint before the change. Needs the checkpoint pool (`--prompt-cache`) and an expert cache that holds every expert; a read across cards takes none. Off by default: a message read in parts cut at these checkpoints rounds differently from one read whole. |
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |

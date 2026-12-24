@@ -439,6 +439,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
+    lreq.prompt_checkpoints = o.prompt_checkpoints;
     lreq.series_draft = o.series_draft;
     lreq.shared_draws = o.shared_draws;
     lreq.draft = o.spec >= 2 && o.spec_oracle.empty();

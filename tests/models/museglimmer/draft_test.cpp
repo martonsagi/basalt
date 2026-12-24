@@ -61,14 +61,15 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
     sp.top_k = 64;
     const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
     check(s.sampled_series_rows(sp) == (tensor ? 64 : 0), "only a tensor session offers early sampled series");
+    check(!s.greedy_series_pieces(sp) && !s.prompt_checkpoint_rows(), "sampled lookup and solo prompt caching stay separate");
     sp.top_k = 20;
     check(!s.sampled_series_rows(sp), "other top-k settings keep ordinary lookup");
     sp.top_k = 64;
     sp.greedy = true;
-    check(!s.sampled_series_rows(sp), "greedy keeps ordinary lookup");
+    check(!s.sampled_series_rows(sp) && s.greedy_series_pieces(sp) == tensor, "greedy tensor lookup can join decimal pieces");
     sp.greedy = false;
     sp.temperature = 0.f;
-    check(!s.sampled_series_rows(sp), "zero temperature keeps ordinary lookup");
+    check(!s.sampled_series_rows(sp) && s.greedy_series_pieces(sp) == tensor, "zero temperature uses the greedy policy");
     check(!s.skip_draft_for_series(16) && !s.skip_draft_for_series(31) && s.skip_draft_for_series(32) &&
           !s.skip_draft_for_series(63) && s.skip_draft_for_series(64),
           "only a full wide series can replace a draft pass");
@@ -108,6 +109,7 @@ void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest re
         need(ss[k]->prepare(), "prepare multi");
         need(ss[k]->kv_back(256), "kv_back multi");
     }
+    check(!ss[0]->prompt_checkpoint_rows(), "INT8 KV keeps the normal turn checkpoints");
     check(ss[0]->max_lookup_window() == 64 && ss[0]->max_window() == 16, "multi-slot keeps 16-row neural block and 64-row lookup");
     need(ss[0]->round_begin(2), "round_begin(2)");
     check(ss[0]->window_limit(0) == 16 && ss[1]->window_limit(0) == 16, "concurrent round caps lookup width to 16");

@@ -939,9 +939,9 @@ class Startup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
 
-    def test_draft_settings_use_explicit_modes(self):
+    def test_preset_switches_use_explicit_modes(self):
         from serve.config import engine_words
-        for key in ("shared-draws", "series-draft"):
+        for key in ("shared-draws", "series-draft", "prompt-checkpoints"):
             for mode in ("on", "off"):
                 self.assertEqual(engine_words(key, mode), ["--" + key, mode])
             for bad in (False, True, 0, "disabled", ["off"]):

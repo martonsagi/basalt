@@ -167,6 +167,9 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    bool greedy_series_pieces(const bk::SamplerParams& sp) const override {
+        return (sp.greedy || sp.temperature <= 0.f) && m_.flags().series_draft && m_.supports_series_draft();
+    }
     int sampled_series_rows(const bk::SamplerParams& sp) const override {
         return m_.flags().series_draft && m_.supports_series_draft() && !sp.greedy && sp.temperature > 0.f &&
                sp.top_k == 64 ? kLookupRows : 0;
@@ -227,6 +230,10 @@ public:
     int prefill_window_rows() const override { return m_.tensor() || !m_.multi_card() ? kChunk : 0; }
     int prefill_alone_rows() const override { return m_.tensor() ? 16 * kChunk : prefill_window_rows(); }
     bool prefill_grid_yieldable() const override { return m_.tensor(); }
+    // Reuse a long text prompt up to a completed grid boundary when its ending changes.
+    int64_t prompt_checkpoint_rows() const override {
+        return m_.flags().prompt_checkpoints && m_.supports_prompt_checkpoints() ? 4 * kChunk : 0;
+    }
     int prefill_beside_rows() const override { return m_.tensor() ? kChunk + 1 : 1; }
     int64_t prefill_between_min_rows() const override { return m_.tensor() ? kChunk : 0; }
     // A long-context chunk takes longer to read, but the decoding slots still need just a short turn.

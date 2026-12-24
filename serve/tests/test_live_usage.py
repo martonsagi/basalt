@@ -667,8 +667,8 @@ class UsageAndStatus(unittest.TestCase):
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
 
-    def test_draft_settings_report_the_loaded_mode(self):
-        for key in ("shared_draws", "series_draft"):
+    def test_preset_switches_report_the_loaded_mode(self):
+        for key in ("shared_draws", "series_draft", "prompt_checkpoints"):
             self.assertNotIn(key, self.svc.v1_status())
             for mode in ("on", "off"):
                 with mock.patch.object(self.engine, "info", {key: mode}, create=True):

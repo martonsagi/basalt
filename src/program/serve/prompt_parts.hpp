@@ -149,6 +149,21 @@ inline std::vector<int64_t> stride_stops(int64_t at, int64_t end, int64_t root, 
     return out;
 }
 
+/// Keep a complete grid boundary near the end for edits to a trailing question. Preserve the earliest
+/// periodic stop for deeper edits and the two most recent ones when the chain is full.
+inline std::vector<int64_t> grid_stride_stops(int64_t at, int64_t end, int64_t root, int64_t stride, int64_t grid) {
+    constexpr size_t limit = basalt::program::conv_cache::kStrides;
+    static_assert(limit >= 2);
+    if (grid <= 0 || stride <= 0 || stride % grid || at < 0 || end <= at || end - at < stride) return {};
+    auto out = stride_stops(at, end, root, stride, limit);
+    const int64_t tail = (end - 64) / grid * grid;
+    if (tail > at && tail > root && (out.empty() || tail > out.back())) {
+        if (out.size() == limit) out.erase(out.begin() + 1);
+        out.push_back(tail);
+    }
+    return out;
+}
+
 /// A checkpoint inside a long prompt part (stride_stops), beside the root and the turn ends.
 template <class Checkpoint>
 bool is_stride(const Checkpoint& c) { return c.source == basalt::core::ConversationCheckpoint::kPeriodic; }

@@ -178,6 +178,7 @@ struct CommonOptions {
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
+    bool prompt_checkpoints = true;   ///< --prompt-checkpoints: cache long text for edits
     int prompt_cache = model::flag_default::prompt_cache;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.

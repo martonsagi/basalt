@@ -678,6 +678,22 @@ int run_prompt_parts_test() {
         check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");
     }
     {
+        using basalt::program::serve::grid_stride_stops;
+        using V = std::vector<int64_t>;
+        const auto stops = [](int64_t start, int64_t end, int64_t root = -1) {
+            return grid_stride_stops(start, end, root, 8192, 2048);
+        };
+        check(stops(0, 79999) == V({49152, 65536, 73728, 79872}), "reserve a late grid boundary within the stride budget");
+        check(stops(49152, 79999) == V({57344, 65536, 73728, 79872}), "resume only after the restored prefix");
+        check(stops(0, 79999, 79872) == V({49152, 57344, 65536, 73728}), "never duplicate the root");
+        check(stops(0, 8255) == V({6144}) && stops(0, 8256) == V({8192}), "leave room for a changed suffix");
+        check(stops(0, 12288) == V({8192, 10240}), "a spare stride slot holds the late checkpoint");
+        check(stops(0, 8191).empty() && stops(73728, 79999).empty() && stops(8192, 8192).empty(),
+              "short reads and already-read tails keep the normal boundaries");
+        check(grid_stride_stops(0, 79999, -1, 0, 2048).empty() && grid_stride_stops(0, 79999, -1, 8192, 0).empty() &&
+              grid_stride_stops(0, 79999, -1, 8191, 2048).empty(), "disabled and misaligned grids never cut a prompt");
+    }
+    {
         using basalt::program::serve::stride_stops;
         using V = std::vector<int64_t>;
         constexpr int64_t kEvery = 16384;

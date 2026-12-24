@@ -50,8 +50,8 @@ class Text(unittest.TestCase):
         self.assertEqual(got["revision"], self.read()["revision"])
         return got
 
-    def test_draft_settings_preview_and_rollback(self):
-        for key in ("shared-draws", "series-draft"):
+    def test_preset_switches_preview_and_rollback(self):
+        for key in ("shared-draws", "series-draft", "prompt-checkpoints"):
             for value in ("off", "on"):
                 version = self.read()["revision"]
                 preview = self.tab.preview("a", {key: value}, False, True)

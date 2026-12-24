@@ -71,7 +71,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if (wide > most)
             series = sampled_series_window(*sl.sfx, (size_t) sl.produced, wide, sl.sbuf.data(), sl.dr, sl.n_dr, sl.guard.get());
         if (!series && rows > most) {
-            series = series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr);
+            const bool pieces = lone_round && !constrained && s.greedy_series_pieces(sp);
+            series = series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, pieces);
             // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
             if (rows > lookup && series + 1 != rows) series = 0;
         }
