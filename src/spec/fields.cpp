@@ -89,7 +89,7 @@ bool continue_rows(View source, const Row (&ex)[3], View partial, std::string& t
         found = true;
         tail.clear();
         View ahead = source;
-        for (int r = 0; !ahead.empty() && r < 8 && tail.size() < 512; ++r) {
+        for (int r = 0; !ahead.empty() && r < 16 && tail.size() < 512; ++r) {
             size_t stop = ahead.find('\n');
             Row next;
             if (!next.parse(ahead.substr(0, stop)) || !row.same(next)) break;
@@ -145,7 +145,7 @@ int SuffixDrafter::propose_fields(size_t generated, int cap, int32_t* out,
     std::vector<int32_t> ids;
     if (!encode(View(tail).substr(0, 512), ids)) return 0;
     const int avail = std::min(cap, (int) ids.size());
-    const int k = avail >= 31 ? 31 : avail >= 15 ? 15 : avail >= 11 ? 11 : avail >= 7 ? 7 : 0;
+    const int k = avail >= 63 ? 63 : avail >= 31 ? 31 : avail >= 15 ? 15 : avail >= 11 ? 11 : avail >= 7 ? 7 : 0;
     for (int i = 0; i < k; ++i)
         if (ids[i] < 0 || bytes(ids[i]).empty()) return 0;
     std::copy_n(ids.begin(), k, out);

@@ -69,7 +69,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if (capacity > sl.sbuf.size()) sl.sbuf.resize(capacity);
         int series = 0;
         if (wide > most)
-            series = sampled_series_window(*sl.sfx, (size_t) sl.produced, wide, sl.sbuf.data(), sl.dr, sl.n_dr, sl.guard.get());
+            series = sampled_series_window(*sl.sfx, (size_t) sl.produced, wide, sl.sbuf.data(), sl.dr, sl.n_dr, sl.guard.get(),
+                                           lone_round && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty());
         if (!series && rows > most) {
             const bool pieces = lone_round && !constrained && s.greedy_series_pieces(sp);
             series = series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, pieces);

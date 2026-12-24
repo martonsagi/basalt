@@ -34,14 +34,18 @@ void unit_tests() {
             SuffixDrafter d;
             for (char c : prompt) d.append(c);
             for (char c : text) d.append(c);
-            int32_t out[32] = {};
+            int32_t out[64] = {};
             const int k = d.propose_fields(text.size(), cap, out, bytes, encode);
-            check(k >= 0 && k <= cap && k <= 31 && out[k] == 0, "a field lookup writes only the proposed tokens");
+            check(k >= 0 && k <= cap && k <= 63 && out[k] == 0, "a field lookup writes only the proposed tokens");
             std::string result;
             for (int i = 0; i < k; ++i) result += (char) out[i];
             return result;
         };
         check(propose(input, reply) == tail.substr(0, 31), "copy two changing fields in the output order");
+        const std::string more = "19 Jan\n62 Dot\n20 Tom\n97 Leo\n41 Ann\n";
+        const std::string continued = tail + "Jan,19\nDot,62\nTom,20\nLeo,97\nAnn,41\n";
+        check(propose(input + more, reply, 63) == continued.substr(0, 63) &&
+              propose(input + more, reply, 62) == continued.substr(0, 31), "a full column proposal respects the verification budget");
         check(propose(input, reply + "Ka") == tail.substr(2, 31) && propose(input, reply + "Ke").empty(),
               "a partial row must agree byte for byte");
         auto gated = [&](bool greedy, bool grammar) {

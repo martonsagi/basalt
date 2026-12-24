@@ -449,10 +449,19 @@ public:
     }
     // Borrow the model's full width only when the entire prediction is valid at the current grammar state.
     int sampled_series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                              const int32_t* drafts, int count, basalt::program::grammar::Guard* guard) const {
-        const int n = series_window(index, generated, rows, out, drafts, count, true);
-        if (n != rows - 1 || (guard && guard->on() && !guard->takes(out, n))) return 0;
-        return n;
+                              const int32_t* drafts, int count, basalt::program::grammar::Guard* guard, bool fields) const {
+        int n = series_window(index, generated, rows, out, drafts, count, true);
+        if (n != rows - 1) {
+            if (!fields || o.reproducible || rows < basalt::spec::DraftPolicy::kMaxT) return 0;
+            n = index.propose_fields(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
+                [this](std::string_view text, std::vector<int32_t>& ids) {
+                    return text_tokenizer.encode_proposal(text, ids) &&
+                           std::all_of(ids.begin(), ids.end(), [this](int32_t id) { return id >= 0 && id < n_vocab; });
+                });
+            if (n + 1 != rows && n + 1 != basalt::spec::DraftPolicy::kMaxT) return 0;
+            if (count > 0 && out[0] != drafts[0]) return 0;
+        }
+        return guard && guard->on() && !guard->takes(out, n) ? 0 : n;
     }
     // The next full series window may be shorter if the KV pages can hold fewer rows.
     bool series_continues(const basalt::model::ModelSession& session, const basalt::spec::SuffixDrafter& index,

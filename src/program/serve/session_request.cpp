@@ -59,7 +59,8 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     int series = 0;
     if (wide > neural && wide <= available && wide <= max_lookup_window())
         series = runtime_.sampled_series_window(*rt_.sfx, (size_t) produced_n, wide, sbuf_.data(), drafts_.data(),
-                                                n_draft_, gguard.get());
+                                                n_draft_, gguard.get(), runtime_.req_imgs.empty() && req_logprobs < 0 &&
+                                                !script_guard.on && !req_bias_present);
     if (!series && most > neural) {
         const bool pieces = !ppl && !(gguard && gguard->on()) && rt_.session().greedy_series_pieces(req_sp);
         series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, pieces);
