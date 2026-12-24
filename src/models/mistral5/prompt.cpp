@@ -316,7 +316,8 @@ cudaError_t PromptPath::alloc_all() {
     // When both fit in the loan, put work at the deep end. The first layers have many
     // copies there and we can read them before work starts. On a smaller loan take staging first.
     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
-    const bool peer_direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
+    // When the peer computes its own experts, only host weights use staging.
+    const bool peer_direct = !peer_ && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     bool ok = true;
     // Peer-to-peer DMA requires cudaMalloc memory: ExpertTier's segmented VMM arena grants access only to the main card.
     // Keep staging out of the loan when direct peer copies are active, falling back to the loan if free VRAM is tight.
