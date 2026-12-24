@@ -59,11 +59,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
         const int copied = lone_round ? sl.copied : 0;
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained, copied);
+        const int lookup_cap = !lone_round && s.greedy_series_pieces(sp) ? most : s.max_lookup_window();
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, lookup_cap, available, greedy, constrained, copied);
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > lookup && extra <= available ? extra : lookup;
-        const int sampled = lone_round ? s.sampled_series_rows(sp) : 0;
+        const int sampled = s.sampled_series_rows(sp);
         const int wide = sampled <= available && sampled <= s.max_lookup_window() ? sampled : 0;
         const size_t capacity = (size_t) std::max(rows, wide);
         if (capacity > sl.sbuf.size()) sl.sbuf.resize(capacity);

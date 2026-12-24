@@ -161,7 +161,9 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = stale().message;
         return false;
     }
-    if (m_.sessions() > 1 && r.row_tokens && r.n_tokens > kRows) {
+    const int limit = r.sampling ? sampled_series_rows(*r.sampling) : 0;
+    if (m_.sessions() > 1 && r.row_tokens && r.n_tokens > kRows &&
+        !(limit == kLookupRows / 2 && r.n_tokens <= limit && !r.drawn_drafts)) {
         err = "batch segment exceeds per-session logit rows";
         return false;
     }
@@ -206,8 +208,15 @@ void Session::batch_take(const model::BatchView& v, int i) {
     head_logits_ = logits_;
     head_gen_ = 0;
     if (h == 0) return;
-    cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
-    if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+    float* rows = sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V;
+    if (h > kRows) {
+        // The slots finish their draws and redraws before another batch writes this head.
+        head_logits_ = rows;
+        head_gen_ = sh_->blog_gen;
+    } else {
+        cudaMemcpyAsync(logits_, rows, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    }
+    if (r.logits) cudaMemcpyAsync(r.logits, head_logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
 // Plain greedy draws have no per-slot inputs. When every row needs a pick, read the contiguous batch head once.

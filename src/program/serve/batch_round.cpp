@@ -286,6 +286,23 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
+            // Spend spare rows only for a pair of full sampled series. A mixed round keeps its normal latency.
+            if (n_local == 2 && total_act == 2) {
+                const auto wide_series = [&](int i) {
+                    const auto& w = wins[(size_t) i];
+                    const int b = slots_in[(size_t) i];
+                    auto& session = slot_session(b);
+                    return w.from_sfx && !w.match && w.T > session.max_window() &&
+                           w.T == session.sampled_series_rows(slot_sampling[(size_t) b]);
+                };
+                const bool first = wide_series(0);
+                if (first != wide_series(1)) {
+                    const size_t i = first ? 0 : 1;
+                    const int b = slots_in[i];
+                    slot_window_begin(b, wins[i], slot_session(b).max_window());
+                    rows[i] = wins[i].T;
+                }
+            }
             const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {

@@ -171,8 +171,9 @@ public:
         return (sp.greedy || sp.temperature <= 0.f) && m_.flags().series_draft && m_.supports_series_draft();
     }
     int sampled_series_rows(const bk::SamplerParams& sp) const override {
-        return m_.flags().series_draft && m_.supports_series_draft() && !sp.greedy && sp.temperature > 0.f &&
-               sp.top_k == 64 ? kLookupRows : 0;
+        if (!m_.flags().series_draft || !m_.supports_series_draft() || sp.greedy || sp.temperature <= 0.f || sp.top_k != 64) return 0;
+        if (sh_->round_slots == 1) return kLookupRows;
+        return sh_->round_slots == 2 ? kLookupRows / 2 : 0;
     }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
@@ -180,7 +181,13 @@ public:
     }
     int window_limit(int64_t pos) const override {
         if (max_lookup_window() <= kRows) return 0;
-        if (m_.sessions() > 1 && sh_->round_slots > 1) return kRows;
+        if (m_.sessions() > 1 && sh_->round_slots > 1) {
+            if (sh_->round_slots != 2 || !m_.flags().series_draft || !m_.supports_series_draft()) return kRows;
+            // Each rank may spend at most the pages its ordinary neural window already needs.
+            for (const auto& kv : pooled_)
+                if (kv.growth(pos + kLookupRows / 2) > kv.growth(pos + kRows)) return kRows;
+            return kLookupRows / 2;
+        }
         // The next neural window already needs its pages. Check the same budget before that
         // reservation, when deciding whether a full lookup can replace the draft pass.
         const auto& kv = pooled_[0];
@@ -271,7 +278,7 @@ private:
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
     float* window_logits(int head) const { return m_.sessions() > 1 && head > kRows ? sh_->blog : logits_; }
-    bool head_valid() const { return head_logits_ != sh_->blog || head_gen_ == sh_->blog_gen; }
+    bool head_valid() const { return head_logits_ == logits_ || head_gen_ == sh_->blog_gen; }
     core::HeadRows head_rows() const { return {head_logits_, stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more

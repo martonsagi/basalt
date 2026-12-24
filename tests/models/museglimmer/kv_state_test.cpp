@@ -11,6 +11,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -254,6 +255,42 @@ void run(const std::string& pack, const char* kv, bool drafter, Cards cards) {
         check(other.size() == cells.size() && std::equal(cells.begin(), cells.end(), other.begin(),
               [](const auto& x, const auto& y) { return x.k == y.k && x.v == y.v; }), "both tensor halves copy byte for byte");
         check(greedy(dst, lead.back(), at, 24) == first, "another slot resumes the same greedy tokens");
+        if (drafter && s.max_lookup_window() == 64) {
+            need(s.round_begin(2), "start a paired round");
+            model::ModelSession* slots[] = {&s, &dst};
+            model::DecodeRequest requests[2];
+            kernels::SamplerParams sp[2];
+            int32_t tokens[2][32], picks[2][32];
+            for (int i = 0; i < 2; ++i) {
+                for (int j = 0; j < 32; ++j) tokens[i][j] = token_at(at + 24 + j + 37 * i);
+                sp[i].seed = i == 0 ? 7 : 41;
+                sp[i].temperature = 1.f;
+                sp[i].top_p = 0.95f;
+                sp[i].top_k = 64;
+                auto& r = requests[i];
+                r.tokens = tokens[i];
+                r.row_tokens = picks[i];
+                r.pos = at + 24;
+                r.sampling = &sp[i];
+                r.n_tokens = 32;
+            }
+            check(s.sampled_series_rows(sp[0]) == 32, "two slots can each verify 32 rows");
+            need(s.decode_batch(slots, requests, 2), "paired series batch");
+            std::vector<float> logits[2];
+            std::vector<float> lp(32 * kernels::kLogprobStride);
+            for (int i = 0; i < 2; ++i) {
+                logits[i].resize((size_t) started.model->desc().n_vocab);
+                need(slots[i]->copy_logits(31, logits[i].data()), "copy the last row of each half");
+                need(slots[i]->row_logprobs(0, 32, picks[i], 1, lp.data()), "logprobs for a paired window");
+                int32_t same = -1;
+                need(slots[i]->resample_row(31, nullptr, nullptr, same), "redraw the last row");
+                check(same == picks[i][31], "the slot keeps its own seed and head");
+            }
+            check(logits[0] != logits[1], "the two verification heads are disjoint");
+            need(s.round_begin(3), "check higher concurrency");
+            check(!s.sampled_series_rows(sp[0]), "three slots keep neural widths");
+            need(s.round_begin(1), "leave paired round");
+        }
         dst.kv_trim(0);
         check(!s.can_copy_cells_from(dst, at), "a trimmed source cannot supply cells");
     }
