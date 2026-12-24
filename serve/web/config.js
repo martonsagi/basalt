@@ -111,7 +111,7 @@ function cfgKeyAt(text, caret) {
 }
 // Only offer the switch when a loaded engine reports that it supports this mode.
 // The config editor also accepts reserved block names and positional targets. Never send those as aliases.
-const CFG_MODES = ["shared-draws", "series-draft", "prompt-checkpoints"];
+const CFG_MODES = ["shared-draws", "series-draft", "paired-trees", "prompt-checkpoints"];
 function cfgModeChange(state, key) {
   if (!CFG_MODES.includes(key)) return null;
   const model = state?.engine?.model, mode = state?.engine?.[key.replace("-", "_")];

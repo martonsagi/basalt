@@ -13,6 +13,14 @@ from serve.prompt import PromptText, room_error
 SLOT_MARGIN = 8       # tokens the engine keeps free in a slot's context beyond prompt and answer
 
 
+def budget_key(sampling, info) -> str:
+    """An explicit zero opts out even when the prompt count arrives after admission."""
+    budget = (sampling or {}).get("reasoning_budget_tokens")
+    if type(budget) in (int, float) and budget == 0 and info.get("paired_trees") == "on":
+        return " unbudgeted=1"
+    return ""
+
+
 class EngineBatch:
     """ProcessEngine's batched generation."""
 
@@ -44,7 +52,7 @@ class EngineBatch:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False, stamps=None):
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}) + budget_key(sampling, self.info)
         if isinstance(ids, PromptText) and ids.clip:
             keys += " clip=1"
         out: list[int] = []

@@ -103,6 +103,7 @@ struct DraftState {
     kernels::DraftTree* tree_h = nullptr;
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
+    bool pair_ready = false, pair_active = false;
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
 };
 

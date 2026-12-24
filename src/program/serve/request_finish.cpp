@@ -195,6 +195,7 @@ Flow Request::complete() {
             sl.ids = runtime_.live;
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
+            sl.unbudgeted = req_unbudgeted;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
                             sl.grammar_resamples = grammar_resamples;

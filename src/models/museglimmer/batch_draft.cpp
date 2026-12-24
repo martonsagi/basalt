@@ -44,6 +44,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
         ds.pending = 0;
+        ds.pair_ready = false;
         ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
@@ -152,6 +153,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             if (!tree && draw.depths > 0)
                 draft_noise(d.lp, bk::kLogprobStride, dg.top_k, std::min(depth, draw.depths),
                             draw.seed, draw.counter, draw.noise * kTreeTemp, s);
+            const bool paired = count == 2 && m_.paired_trees() && ss[0]->pair_allowed_ && ss[1]->pair_allowed_ &&
+                                draw.depths && depth == kRows - 1;
             const auto select = [&](const float* lp, const float* sel, float* pairs, cudaStream_t st) {
                 if (tree) {
                     bk::candidate_tree(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
@@ -159,6 +162,13 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 } else
                     bk::candidate_path(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
                                        ds.ids, ds.conf, bk::CandidateDraw{}, st, nullptr, nullptr, pairs);
+                if (paired) {
+                    // The shared perturbation is already present in the linear shortlist.
+                    auto adjusted = draw;
+                    adjusted.noise = 0;
+                    bk::candidate_tree(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
+                                       kRows, ds.tree, st, ds.tree_scale, ds.tree_scale + kTreeNodes, pairs, adjusted);
+                }
             };
             const float* sel = d.sel + (tree ? 0 : (size_t) row * dg.rank);
             if (w.peer_selector) {
@@ -186,9 +196,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
                 }
                 cudaStreamWaitEvent(s, h.done, 0);
             } else select(d.lp, sel, d.pairs, s);
-            if (tree) {
+            ds.pair_ready = paired;
+            if (tree || paired) {
                 cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
-            } else {
+            }
+            if (!tree) {
                 cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
                 cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
             }

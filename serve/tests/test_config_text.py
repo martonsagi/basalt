@@ -51,7 +51,7 @@ class Text(unittest.TestCase):
         return got
 
     def test_preset_switches_preview_and_rollback(self):
-        for key in ("shared-draws", "series-draft", "prompt-checkpoints"):
+        for key in ("shared-draws", "series-draft", "paired-trees", "prompt-checkpoints"):
             for value in ("off", "on"):
                 version = self.read()["revision"]
                 preview = self.tab.preview("a", {key: value}, False, True)

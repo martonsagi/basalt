@@ -162,6 +162,9 @@ To replay an older seed, open **Config** with the preset loaded and click **shar
 Review the model entry (`"shared-draws": "off"`), save and restart the server. You can also use `--shared-draws off` on the command line. The loaded preset reports `shared_draws` in `/v1/status`. Set `"on"` or remove the override to restore the default. Greedy requests, other top-k
 values, split mode and plain decoding use the original sampler throughout.
 
+With NVFP4 tensor weights and KV, `spec` 16 and shared draws, `paired-trees` defaults to `on`. When two text requests sample at `top_k` 64 and both explicitly set `reasoning_budget_tokens` to 0, the target can verify two independent draft trees together. Each stream keeps its own accepted path. Automatic reasoning limits, constrained windows, penalties, log probabilities and prompt lookup keep the usual verification. This setting leaves the reasoning budget and single-stream verification unchanged.
+To keep linear drafts for pairs, switch **paired-trees** off in **Config**, save and restart. Check `paired_trees` in `/v1/status` after loading. Disabling shared draws disables paired trees too.
+
 With NVFP4 tensor weights and `spec` 16, `series-draft` defaults to `on`. The CPU can follow counters such as 999 to 1000 even when the number of tokens changes. At sampled `top_k` 64 a lone stream can also copy fields from prompt rows into CSV or JSON. Two sampled series may each use 32 rows. They skip a DFlash pass together only after both windows match and both continuations fit. Mixed rounds keep their ordinary widths. The target checks every token and tool calls keep their grammar.
 To restore ordinary lookup, click **series-draft = on → off** in **Config**, save and restart, or use `--series-draft off`. Check `series_draft` in `/v1/status` after loading. This switch is independent of `shared-draws`.
 

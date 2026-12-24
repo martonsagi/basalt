@@ -74,7 +74,7 @@ struct Shared {
     float* blog = nullptr;                                               // a batch's logits [R][V], also wide lone-slot head rows
     float* blp = nullptr;                                                // shared logprob scratch for wide lone-slot windows (> kRows)
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
-    int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int32_t* tree = nullptr;                                             // a tree window's key tables and draw depths for up to two trees
     int round_slots = 1;                                                 // active slots in the current round (round_begin)
     uint64_t blog_gen = 0;                                               // bumped on every write to `blog` (guards stale wide reads)
     model::BatchShared batch;
@@ -163,6 +163,7 @@ public:
         sh_->round_slots = std::max(running, 1);
         return {};
     }
+    int paired_tree_rows(const model::DecodeRequest& r, int other_rows) const override;
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
@@ -276,6 +277,8 @@ private:
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
+    void tree_rows(const model::DecodeRequest& r, int n, int32_t* tokens, int32_t* positions, int32_t* table, int32_t* depths);
+    bool keep_tree(const model::DecodeRequest& r, int n, const int32_t* picks, int32_t* out, float* taps, cudaStream_t stream);
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
     float* window_logits(int head) const { return m_.sessions() > 1 && head > kRows ? sh_->blog : logits_; }
     bool head_valid() const { return head_logits_ == logits_ || head_gen_ == sh_->blog_gen; }
@@ -351,6 +354,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    bool pair_allowed_ = false;   ///< the last draw permits a paired draft
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

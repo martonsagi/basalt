@@ -127,6 +127,7 @@ void Session::draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s
 
 void Session::draft_reset(int64_t pos) {
     if (!ds_) return;
+    ds_->pair_ready = false;
     ds_->from = ds_->end = pos;
     ds_->pending = 0;
 }

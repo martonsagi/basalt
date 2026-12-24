@@ -577,14 +577,14 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
         const core::OnDevice on(ts.devs[1]);
         cudaMemcpyAsync(ts.sh1->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, ts.stream1);
         if (tree)
-            cudaMemcpyAsync(ts.sh1->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, ts.stream1);
+            cudaMemcpyAsync(ts.sh1->tree, tree_h_, (size_t) (view_ ? 2 * kRows : kRows) * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, ts.stream1);
     }
     const auto run = [&](int r, bool first, auto&& f) {
         const core::OnDevice on(ts.devs[r]);
         const bk::PdlScope pdl(true, first);
         f(r);
     };
-    if (ts.loaded.insert(view_ ? 1ull << 63 | batch_kernels(full_keys) : shape).second) {   // kernels no window has run
+    if (ts.loaded.insert(view_ ? 1ull << 63 | (uint64_t(tree) << 62) | batch_kernels(full_keys) : shape).second) {   // kernels no window has run
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) {
             err = "a card's stream failed before a window of new kernels";
             return false;

@@ -129,6 +129,7 @@ struct CommonOptions {
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
     /// 0 = plain decode.  `spec_oracle` drafts from a token file (the expected continuation, for the exactness test).
     int spec = model::flag_default::spec;
+    bool paired_trees = true;         ///< verify independent trees for two eligible streams
     bool series_draft = true;         ///< --series-draft: predict repeating records for target verification
     bool shared_draws = true;         ///< --shared-draws: share the target's per-token draws with the draft tree
     bool spec_given = false;           ///< --spec on the command line

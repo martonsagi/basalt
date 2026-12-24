@@ -61,23 +61,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     bool chain = true;   // a chain of nodes is a plain window (with whatever follows it)
     for (int t = 1; t < N && chain; ++t) chain = tr.parent[t] == t - 1;
     if (N < 2 || chain) return false;
-    const int32_t* tok = tr.tokens;
-    const int32_t* par = tr.parent;
-    const int32_t* dep = tr.depth;
-    const int E = g_.n_embd;
-    const int64_t V = g_.n_vocab;
     int32_t pos[kTreeNodes];
-    int32_t* tab = tree_h_;
-    int32_t* depth = tree_h_ + (size_t) kRows * kTreeSlots;
-    for (int t = 0; t < N; ++t) {
-        depth[t] = dep[t];
-        pos[t] = (int32_t) (r.pos + dep[t]);
-        int32_t* row = tab + (size_t) t * kTreeSlots;
-        row[0] = (int32_t) r.pos;
-        for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
-    }
+    tree_rows(r, N, nullptr, pos, tree_h_, tree_h_ + kRows * kTreeSlots);
     std::string err;
-    if (!forward(tok, N, r.pos, N, err, pos, true)) {
+    if (!forward(tr.tokens, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
@@ -89,9 +76,47 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
+    if (!keep_tree(r, N, p, r.row_tokens, x_->draft.dacc, stream_)) {
+        res = {model::Status::Error, "museglimmer: a card's stream failed"};
+        return true;
+    }
+    const int L = head_rows_;
+    const int64_t V = g_.n_vocab;
+    if (r.next_token) *r.next_token = r.row_tokens[L - 1];
+    if (r.logits && core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        res = {model::Status::Error, "museglimmer: copying the logits failed"};
+        return true;
+    }
+    if (!alone() && !settled()) res = {model::Status::Error, "museglimmer: the window failed"};
+    else res = {};
+    return true;
+}
+
+// Each segment addresses its own KV cells. The table and depth offsets use the row in the combined batch.
+void Session::tree_rows(const model::DecodeRequest& r, int N, int32_t* tokens, int32_t* pos, int32_t* tab, int32_t* depth) {
+    const auto& tr = *ds_->tree_h;
+    const int32_t* tok = tr.tokens;
+    const int32_t* par = tr.parent;
+    const int32_t* dep = tr.depth;
+    for (int t = 0; t < N; ++t) {
+        if (tokens) tokens[t] = tok[t];
+        depth[t] = dep[t];
+        pos[t] = (int32_t) (r.pos + dep[t]);
+        int32_t* row = tab + (size_t) t * kTreeSlots;
+        row[0] = (int32_t) r.pos;
+        for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
+    }
+}
+
+// The accepted path is increasing, so the picks can be compacted in place.
+bool Session::keep_tree(const model::DecodeRequest& r, int N, const int32_t* p, int32_t* out, float* dacc, cudaStream_t stream) {
+    const auto& tr = *ds_->tree_h;
+    const int32_t* tok = tr.tokens;
+    const int32_t* par = tr.parent;
+    const int E = g_.n_embd;
+    const int64_t V = g_.n_vocab;
     // the kept path: path[k] the node at depth k, out[k] the pick after it
     TreeCompact tc;
-    int32_t out[kTreeNodes];
     int L = 0;
     for (int cur = 0;;) {
         tc.path[L] = cur;
@@ -123,36 +148,28 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
                 const core::OnDevice on(sh_->tensor->devs[1]);
                 compact(tensor_caches_, 0, g_.n_layers, g_.n_kv / 2, sh_->tensor->stream1);
             }
-            compact(caches_, 0, g_.n_layers, g_.n_kv / 2, stream_);
+            compact(caches_, 0, g_.n_layers, g_.n_kv / 2, stream);
         } else {
             for (int card = 0; card < m_.cut().cards(); ++card) {
                 const core::OnDevice on(m_.device_of(card));
                 compact(caches_, m_.cut().begin(card), m_.cut().end(card), g_.n_kv,
-                        card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+                        card == 0 ? stream : sh_->split->cards[(size_t) card].stream);
             }
-            if (m_.cut().split() && !split_sync()) {
-                res = {model::Status::Error, "museglimmer: a card's stream failed"};
-                return true;
-            }
+            if (m_.cut().split() && !split_sync()) return false;
         }
-        float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
-            if (tc.path[k] != k) {
-                cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
-                                stream_);
-            }
+            if (tc.path[k] != k)
+                cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream);
     }
-    draft_commit(x_->draft.dacc, L, r.pos, stream_);
-    std::copy(out, out + L, r.row_tokens);
+    // Batch rows live in the shared head until the next round. Retain the accepted path privately.
+    for (int k = 0; k < L; ++k)
+        if (head_logits_ != logits_ || tc.path[k] != k)
+            cudaMemcpyAsync(logits_ + (size_t) k * V, head_logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice, stream);
+    head_logits_ = logits_;
+    head_rows_ = L;
+    head_gen_ = 0;
+    draft_commit(dacc, L, r.pos, stream);
     *r.tree_accepted = L - 1;
-    if (r.next_token) *r.next_token = out[L - 1];
-    if (r.logits && core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        res = {model::Status::Error, "museglimmer: copying the logits failed"};
-        return true;
-    }
-    if (!alone() && !settled()) res = {model::Status::Error, "museglimmer: the window failed"};
-    else res = {};
     return true;
 }
 
@@ -174,7 +191,43 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
+int Session::paired_tree_rows(const model::DecodeRequest& r, int other_rows) const {
+    if (!m_.paired_trees() || !r.allow_paired_tree || !ds_ || !ds_->pair_ready || ds_->pending ||
+        ds_->tree_h->n_nodes != kRows || r.n_tokens < 2 || r.n_tokens > kRows || !r.tree_accepted ||
+        !r.drawn_drafts || !r.row_tokens || r.logits || r.next_token || r.history_len || !r.sampling)
+        return 0;
+    const auto& sp = *r.sampling;
+    if (sp.top_k != 64 || sp.greedy || sp.temperature <= 0.f || sp.allow_mask || sp.row_seeds || sp.row_counters ||
+        sp.n_drawn || r.tokens[0] != ds_->tree_h->tokens[0] || !std::equal(r.tokens + 1, r.tokens + r.n_tokens, ds_->ids_h))
+        return 0;
+    // Fill a half or three-quarter batch without taking rows from a longer proposal.
+    const int longest = std::max(r.n_tokens, other_rows);
+    if (longest >= kRows) return r.n_tokens;
+    const int budget = longest <= kRows / 2 ? kRows : kRows + kRows / 2;
+    return std::max(r.n_tokens, std::min(budget / 2, budget - other_rows));
+}
+
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
+    const bool paired = v.n == 2 && paired_tree_rows(v.reqs[0], v.reqs[1].n_tokens) &&
+                        v.ss[1]->paired_tree_rows(v.reqs[1], v.reqs[0].n_tokens);
+    for (int i = 0; i < v.n; ++i) {
+        auto& slot = *static_cast<Session*>(v.ss[i]);
+        if (slot.ds_) {
+            slot.ds_->pair_ready = false;
+            slot.ds_->pair_active = paired;
+        }
+    }
+    if (paired) {
+        int32_t tok[2 * kRows], pos[2 * kRows];
+        for (int i = 0; i < 2; ++i) {
+            const int row = v.w.segs[(size_t) i].row0;
+            static_cast<Session*>(v.ss[i])->tree_rows(v.reqs[i], v.reqs[i].n_tokens, tok + row, pos + row,
+                                                      tree_h_ + row * kTreeSlots, tree_h_ + 2 * kRows * kTreeSlots + row);
+        }
+        stage(tok, v.w.rows, 0, pos);
+        cudaMemcpyAsync(sh_->tree, tree_h_, 2 * kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, v.stream);
+        return true;
+    }
     key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
@@ -188,10 +241,11 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     ++sh_->blog_gen;
     bool ok = true;
-    if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    const bool paired = ds_ && ds_->pair_active;
+    if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err, paired);
     else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
-    if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
+    if (ok && !paired && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
 }
@@ -199,6 +253,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+    if (ds_ && ds_->pair_active) return;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -222,6 +277,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
 // Plain greedy draws have no per-slot inputs. When every row needs a pick, read the contiguous batch head once.
 // batch_take still saves each slot's logits for grammar redraws, logprobs and copy_logits.
 bool Session::batch_draw_together(const model::BatchView& v) {
+    if (ds_ && ds_->pair_active) return true;
     if (v.n < 2 || v.w.rows > kBatchRows) return false;
     for (int i = 0; i < v.n; ++i) {
         const auto& r = v.reqs[i];
@@ -235,6 +291,33 @@ bool Session::batch_draw_together(const model::BatchView& v) {
 }
 
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    if (ds_ && ds_->pair_active) {
+        const int E = g_.n_embd;
+        const int64_t V = g_.n_vocab;
+        for (int i = 0; i < 2; ++i) {
+            auto& slot = *static_cast<Session*>(v.ss[i]);
+            slot.head_rows_ = v.head[i];
+            slot.head_logits_ = sh_->blog + v.w.segs[(size_t) i].row0 * V;
+            slot.head_gen_ = sh_->blog_gen;
+            const auto* depths = sh_->tree + 2 * kRows * kTreeSlots + v.w.segs[(size_t) i].row0;
+            if (!slot.draw(v.reqs[i], 0, v.head[i], err, v.stream, depths)) return false;
+        }
+        if (!settled()) {
+            err = "paired tree draw failed";
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            auto& slot = *static_cast<Session*>(v.ss[i]);
+            const auto& r = v.reqs[i];
+            float* taps = sh_->draft.dacc + (size_t) v.w.segs[(size_t) i].row0 * E;
+            if (!slot.keep_tree(r, r.n_tokens, slot.pick_h_, slot.pick_h_, taps, v.stream)) {
+                err = "paired tree compaction failed";
+                return false;
+            }
+            picks[i] = slot.pick_h_;
+        }
+        return true;
+    }
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
@@ -283,10 +366,12 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 std::string Session::info_words() const {
     const char* checkpoints = !m_.supports_prompt_checkpoints() ? "" :
         prompt_checkpoint_rows() ? "prompt_checkpoints=on " : "prompt_checkpoints=off ";
+    const char* paired = !m_.supports_shared_draws() || m_.kv_type() != KvType::N4 || m_.sessions() < 2 ? "" :
+        m_.paired_trees() ? "paired_trees=on " : "paired_trees=off ";
     const char* series = !m_.supports_series_draft() ? "" : m_.flags().series_draft ? "series_draft=on " : "series_draft=off ";
     const char* draws = !m_.supports_shared_draws() ? "" : m_.shared_draws() ? "shared_draws=on " : "shared_draws=off ";
     return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
-           " host_weight_bytes=0 host_embedding_bytes=0 " + draws + series + checkpoints + program::spill_words({});
+           " host_weight_bytes=0 host_embedding_bytes=0 " + draws + paired + series + checkpoints + program::spill_words({});
 }
 
 // The weights as the server's map: each layer's projection bytes, all on the one card.

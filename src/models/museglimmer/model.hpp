@@ -139,6 +139,9 @@ public:
         return tensor_ && has_drafter() && flags_.spec == kRows && !pack_.has_stq && !pack_.mx8;
     }
     bool shared_draws() const { return flags_.shared_draws && supports_shared_draws(); }
+    bool paired_trees() const {
+        return flags_.paired_trees && shared_draws() && kv_type() == KvType::N4 && sessions() > 1;
+    }
     bool multi_card() const { return cut_.split() || tensor_; }
     int cards() const { return tensor_ ? kTensorCards : cut_.cards(); }
     int card_of(int l) const { return cut_.card_of(l); }

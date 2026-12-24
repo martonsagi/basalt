@@ -224,6 +224,10 @@ vram-segment-mib.help_in = "vram-elastic"
 vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
+paired-trees.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", models = ["museglimmer"], error = "--paired-trees: on or off"}
+paired-trees.help = "Muse Glimmer NVFP4 tensor mode with --spec 16 and shared draws:\nverify independent draft trees for two eligible requests (default on)."
+paired-trees.doc = {type = "`on`, `off`", default = "`on`", text = "Muse Glimmer tensor mode with NVFP4 weights and KV, `spec` 16 and shared draws. Two sampled requests at `top_k` 64 with `reasoning_budget_tokens` set to 0 can verify separate draft trees together. Set `off` and restart to keep linear drafts for pairs."}
+
 prompt-checkpoints.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", models = ["museglimmer"], error = "--prompt-checkpoints: on or off"}
 prompt-checkpoints.help = "Muse Glimmer tensor mode with NVFP4 KV and multiple slots: cache\nintermediate text blocks for edits to long prompts (default on)."
 prompt-checkpoints.doc = {type = "`on`, `off`", default = "`on`", text = "Muse Glimmer tensor mode with NVFP4 KV, multiple slots and prompt caching. Keep up to four additional checkpoints inside long text for edits and follow-up questions. This uses more host RAM and can slow fresh reads. Set `off` and restart to keep the usual turn checkpoints."}

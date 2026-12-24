@@ -91,6 +91,7 @@ Set a control to `off`, save, restart and reload the preset. Check the matching 
 | Control | Effect of switching off | Status field |
 |---|---|---|
 | `prompt-checkpoints` | Skip the extra text checkpoints and cross-slot copies | `prompt_checkpoints` |
+| `paired-trees` | Keep linear drafts for pairs of requests | `paired_trees` |
 | `series-draft` | Return to ordinary draft lookup | `series_draft` |
 | `shared-draws` | Restore the previous mapping of random draws, which can change seeded output | `shared_draws` |
 

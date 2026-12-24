@@ -262,6 +262,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sp.shared_draws = m_.shared_draws() && sp.top_k == 64 && !sp.greedy && sp.temperature > 0.f &&
                       !sp.row_seeds && !sp.row_counters && sp.n_drawn == 0;
+    pair_allowed_ = r.allow_paired_tree;
     sampling_ = sp;
     draw_origin_ = r.pos + t0;
     sp.row_offsets = offsets;

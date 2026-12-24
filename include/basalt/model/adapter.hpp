@@ -114,6 +114,7 @@ struct LoadRequest {
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
+    bool paired_trees = true;         ///< verify independent trees for two eligible streams
     bool series_draft = true;         ///< predict decimal series in eligible windows
     bool prompt_checkpoints = true;   ///< cache intermediate boundaries of a long text prompt
     bool shared_draws = true;         ///< share per-token randomness between the target and the draft tree
@@ -150,6 +151,7 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    bool allow_paired_tree = false;  ///< this request permits a tree in a two-session batch
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -263,6 +265,8 @@ public:
         (void) slots;
         return false;
     }
+    /// Desired width for a neural window alongside another one. Zero keeps both on the usual batch path.
+    virtual int paired_tree_rows(const DecodeRequest&, int /*other_rows*/) const { return 0; }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the

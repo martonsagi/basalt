@@ -673,6 +673,40 @@ bool Runtime::batch_round() {
                 rows[i] = wins[i].T;
             }
     }
+    // Only the two final neural proposals can share a tree pass. Lookup, grammar and
+    // row limits have already had their say. Leave both windows untouched on any veto.
+    const auto paired_width = [&](size_t i) {
+        const int b = act[i];
+        const auto& win = wins[i];
+        const auto& sl = bs[(size_t) b];
+        const auto& session = slot_session(b);
+        const int width = session.max_window();
+        if (!win.d.allow_paired_tree || !win.d.tree_accepted || !win.d.drawn_drafts || win.from_sfx || win.from_grammar ||
+            sl.n_dr != width - 1 || sl.dprob[0] > 1.5f || width > per_slot_cap || width > slot_context(b) - sl.p ||
+            width > sl.max_new - sl.produced)
+            return 0;
+        return session.paired_tree_rows(win.d, rows[1 - i]);
+    };
+    bool paired = false;
+    if (n_act == 2 && !any_reading && groups.size() == 1 && groups[0].size() == 2 && slot_session(act[0]).full_draft_windows(2)) {
+        const int widths[] = {paired_width(0), paired_width(1)};
+        paired = widths[0] && widths[1] && widths[0] + widths[1] <= std::min(cap, batch_cap);
+        if (paired) {
+            for (size_t i = 0; i < 2; ++i) {
+                if (widths[i] == rows[i]) continue;
+                auto& win = wins[i];
+                const auto& sl = bs[(size_t) act[i]];
+                rows[i] = win.T = win.d.n_tokens = widths[i];
+                win.n_neural = widths[i] - 1;
+                win.win.resize(widths[i]);
+                win.out.resize(widths[i], -1);
+                std::copy_n(sl.dr, win.n_neural, win.win.data() + 1);
+                std::copy_n(sl.dprob, win.n_neural, win.chance);
+                win.d.tokens = win.win.data();
+                win.d.row_tokens = win.out.data();
+            }
+        }
+    }
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
@@ -709,7 +743,10 @@ bool Runtime::batch_round() {
                     if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
                 } else {
                     std::vector<basalt::model::DecodeRequest> rq;
-                    for (const size_t i : group) rq.push_back(wins[i].d);
+                    for (const size_t i : group) {
+                        rq.push_back(wins[i].d);
+                        if (!paired && rq.back().allow_paired_tree) rq.back().tree_accepted = nullptr;
+                    }
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
                 }

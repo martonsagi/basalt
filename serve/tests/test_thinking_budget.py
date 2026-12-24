@@ -106,6 +106,19 @@ class ThinkingBudget(unittest.TestCase):
         return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
                                                   "max_tokens": 600, **extra})
 
+    def test_batched_opt_out_requires_explicit_zero_and_loaded_support(self):
+        from serve.engine.process_batch import budget_key
+        enabled = {"paired_trees": "on"}
+        for value in (0, 0.0):
+            req = {"reasoning_budget_tokens": value}
+            self.assertEqual(budget_key(req, enabled), " unbudgeted=1")
+            self.assertEqual(budget_key(req, {}), "")
+            self.assertEqual(budget_key(req, {"paired_trees": "off"}), "")
+        for value in (None, False, "0", -1, 2000):
+            self.assertEqual(budget_key({"reasoning_budget_tokens": value}, enabled), "")
+        for req in (None, {}, {"reasoning_budget": 0}):
+            self.assertEqual(budget_key(req, enabled), "")
+
     def test_off_by_default(self):
         code, b = self.openai()
         self.assertEqual(code, 200, b)
