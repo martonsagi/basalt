@@ -1,3 +1,87 @@
+# Basalt P2P
+
+An unofficial fork of [Basalt](https://github.com/jesdga95/basalt) for **multi-GPU inference on consumer NVIDIA Blackwell cards**.
+The current focus is [Muse Glimmer 1.5 30B](docs/models/museglimmer.md) on two 16 GB GeForce RTX 5060 Ti GPUs.
+This work tunes inference and memory use. It leaves the model weights unchanged.
+
+**Use `dev-glimmer-tp` for the fork.** The default `main` branch tracks upstream separately and can lag behind it.
+The [upstream releases](https://github.com/jesdga95/basalt/releases) ship upstream code.
+[Development checkpoints](https://github.com/martonsagi/basalt-p2p/tags) pin the fork builds used in comparisons.
+
+## Build and check the GPU link
+
+On Linux, check the [build requirements](docs/building.md#what-a-build-needs) and make sure both GPUs have room
+for the model. If another server already has the pack loaded, check its log before trying to start a second copy.
+
+```sh
+git clone --branch dev-glimmer-tp https://github.com/martonsagi/basalt-p2p.git
+cd basalt-p2p
+cmake --workflow --preset release
+bin/basalt doctor
+```
+
+Place the [30B NVFP4 pack](docs/models/museglimmer.md#pack) in `models/`. Add `--port N` for a free port if 8080 is busy.
+
+```sh
+bin/basalt serve models/Muse-Glimmer-1.5-30B-NVFP4.basalt --gpu 0,1 --gpu-mode tensor --kv nvfp4 --spec 16 --max-running 4
+```
+
+Upstream Basalt already supports [peer transfers](docs/architecture/multi-gpu.md). This fork uses the link when
+CUDA and the hardware expose working peer access. It includes no driver modifications. Check the engine log for
+`2 of 2 ordered pairs enabled` and `link over P2P`. If the link uses host memory, Glimmer can still exchange rows
+through mapped RAM, but the direct peer optimizations below require P2P.
+
+## What changes in Glimmer
+
+- **Two-GPU tensor parallelism.** Building on [upstream PR #4188](https://github.com/jesdga95/basalt/pull/4188),
+  both GPUs process each layer. With a verified peer link the second card can hold the token embeddings and
+  draft selector and share output scoring for short verification windows.
+- **Long prompts.** Both cards reuse projection buffers for prompt reads. A second request with a matching text
+  prefix can copy a checkpoint from an active slot and then continue independently. Retaining checkpoints can use more RAM.
+- **Speculative decoding.** The CPU proposes counters, repeated records and reordered fields. The target model
+  verifies each token. Two concurrent series can share a verification batch when both fit the available memory.
+
+### Measured results
+
+These are two **fork checkpoints** on the same pair of GPUs, with a 180 W driver limit per card and the same undervolt.
+[A](https://github.com/martonsagi/basalt-p2p/commit/639e95ea3686e490e178c8f09217d8bfc74c5e71) is the integrated build.
+[B](https://github.com/martonsagi/basalt-p2p/commit/f901d7465df4f75e5e39dd89e5922cf816122de3) adds active prefix reuse,
+paired drafting and field copying. Rates are output tokens per second.
+
+| Workload | A | B | Change |
+|---|---:|---:|---:|
+| Two simultaneous chats, combined | 273.9 | 292.5 | +6.8% |
+| Two simultaneous JSON lists, combined | 720.4 | 788.6 | +9.5% |
+| Single native conversation | 159.38 | 159.36 | −0.02% |
+| Single native structured generation | 702.24 | 701.74 | −0.07% |
+
+The gains here apply to the concurrent workloads. Single-stream decode and cold prompt reads were essentially unchanged.
+These runs measure the difference between A and B. Both used P2P.
+
+See the [four individual runs, hardware settings and prompts](docs/basalt-p2p-benchmarks.md) to compare workloads.
+
+## Controls and rollback
+
+Open **Config** for the loaded Glimmer preset. Each control defaults to `on` for the tested configuration.
+Set a control to `off`, save, restart and reload the preset. Check the matching field in `/v1/status`.
+
+| Control | Effect of switching off | Status field |
+|---|---|---|
+| `prompt-checkpoints` | Skip the extra text checkpoints and cross-slot copies | `prompt_checkpoints` |
+| `series-draft` | Return to ordinary draft lookup | `series_draft` |
+| `shared-draws` | Restore the previous mapping of random draws, which can change seeded output | `shared_draws` |
+
+For the complete earlier build, use the [integrated checkpoint](https://github.com/martonsagi/basalt-p2p/tree/checkpoint-glimmer-tp-integrated-20261224)
+with its matching server files. Keep separate caches for split and tensor modes. See the [Glimmer guide](docs/models/museglimmer.md#several-cards)
+for pack compatibility and rounding differences.
+
+---
+
+## Upstream Basalt guide
+
+The installation and release links below refer to upstream Basalt. Use the [fork build instructions](#build-and-check-the-gpu-link)
+above for this branch.
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
