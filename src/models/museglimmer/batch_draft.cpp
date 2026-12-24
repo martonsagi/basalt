@@ -140,15 +140,20 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             else
                 bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
                                  d.lp_scratch, s, m_.head().rows);
+            // Advance each stream by its own accepted path, independent of the batch order.
+            const Session& slot = *ss[b.slot];
+            const auto& sp = slot.sampling_;
+            const int64_t used = pos[b.slot] - slot.draw_origin_;
+            bk::TreeDraw draw;
+            if (sp.shared_draws && slot.draw_origin_ >= 0 && used > 0 && used <= slot.head_rows_)
+                draw = {sp.seed, sp.counter + (uint64_t) used, 6, 0.4f, 1.4f};
+            // Unlike the tree, the path uses unscaled logits and selector dots. Perturb its private
+            // shortlist once, before copying it to the peer or reusing it for all predecessors.
+            if (!tree && draw.depths > 0)
+                draft_noise(d.lp, bk::kLogprobStride, dg.top_k, std::min(depth, draw.depths),
+                            draw.seed, draw.counter, draw.noise * kTreeTemp, s);
             const auto select = [&](const float* lp, const float* sel, float* pairs, cudaStream_t st) {
                 if (tree) {
-                    // Advance by the accepted path, independent of how many branches were verified.
-                    const Session& slot = *ss[b.slot];
-                    const auto& sp = slot.sampling_;
-                    const int64_t used = pos[b.slot] - slot.draw_origin_;
-                    bk::TreeDraw draw;
-                    if (sp.shared_draws && slot.draw_origin_ >= 0 && used > 0 && used <= kRows)
-                        draw = {sp.seed, sp.counter + (uint64_t) used, 6, 0.4f, 1.4f};
                     bk::candidate_tree(lp, bk::kLogprobStride, dg.top_k, sel, w.pred, w.succ, dg.rank, ds.anchor, depth,
                                        std::min(B, kTreeNodes), ds.tree, st, ds.tree_scale, ds.tree_scale + kTreeNodes, pairs, draw);
                 } else

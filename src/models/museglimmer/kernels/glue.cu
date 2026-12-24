@@ -6,6 +6,8 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include "../../../kernels/cuda/philox.cuh"
+
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -311,7 +313,27 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
         out[r * n + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
 }
 
+__device__ void noise_row(float* lp, int stride, int top, int p, uint64_t seed, uint64_t counter, float weight) {
+    float* row = lp + (size_t) p * stride;
+    const int k = threadIdx.x;
+    if (k >= top) return;
+    const int32_t id = __float_as_int(row[2 + 2 * k]);
+    if (id >= 0) row[3 + 2 * k] += weight * bk::token_gumbel(seed, counter + p, id);
+}
+
+__global__ void draft_noise_kernel(float* lp, int stride, int top, uint64_t seed, uint64_t counter, float weight) {
+    bk::pdl_wait();
+    noise_row(lp, stride, top, blockIdx.x, seed, counter, weight);
+}
+
 }  // namespace
+
+void draft_noise(float* lp, int stride, int top, int rows, uint64_t seed, uint64_t counter, float weight, void* stream) {
+    if (rows <= 0 || top <= 0) return;
+    bk::launch_pdl(draft_noise_kernel, dim3((unsigned) rows), dim3((unsigned) top), 0, (cudaStream_t) stream,
+                   lp, stride, top, seed, counter, weight);
+    check("draft_noise");
+}
 
 void linearize_embed_scales(uint8_t* table, int64_t n_rows, int width) {
     if (!bk::nvfp4p::fits(n_rows, width) || width > 8192) throw std::invalid_argument("museglimmer: invalid embedding shape");

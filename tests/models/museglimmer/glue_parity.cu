@@ -1,7 +1,9 @@
 // tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end) and the decode
 // attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks):
 // the same bits, at window widths and at a prompt chunk's rows.
+#include "../../kernels/philox_ref.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -314,6 +316,45 @@ void softcap(int rows, int n, int ld, int offset, std::mt19937& g) {
     cudaFree(dst);
 }
 
+void draft_noise(std::mt19937& g) {
+    constexpr int stride = basalt::kernels::kLogprobStride;
+    constexpr float weight = 0.4f / 0.6f;
+    for (int top : {7, 16, 32}) {
+        for (uint64_t seed : {7ull, 0x1234567800000029ull}) {
+            const uint64_t counter = 0xfffffffeull;
+            std::vector<float> rows(15 * stride, -3.f);
+            for (int p = 0; p < 15; ++p) {
+                for (int i = 0; i < top; ++i) {
+                    const int32_t id = (i + p) % 13 ? (int32_t) (g() % 202048) : -1;
+                    std::memcpy(&rows[p * stride + 2 + 2 * i], &id, sizeof(id));
+                    rows[p * stride + 3 + 2 * i] = -(float) (g() % 2000) * 0.01f;
+                }
+            }
+            float* device = up(rows);
+            mg::draft_noise(device, stride, top, 6, seed, counter, weight, nullptr);
+            std::vector<float> got(rows.size());
+            cudaMemcpy(got.data(), device, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaFree(device);
+            bool pass = true;
+            for (int p = 0; p < 6; ++p) {
+                for (int i = 0; i < top; ++i) {
+                    int32_t id;
+                    const int at = p * stride + 2 + 2 * i;
+                    std::memcpy(&id, &rows[at], sizeof(id));
+                    if (id < 0) continue;
+                    const float u = sampler_parity_test::host_philox_uniform(seed, counter + p, 4u + (uint32_t) id);
+                    const float ref = rows[at + 1] - weight * std::log(-std::log(std::max(u, 0x1p-25f)));
+                    if (!(std::abs(got[at + 1] - ref) < 1e-5f)) pass = false;
+                    rows[at + 1] = got[at + 1];
+                }
+            }
+            pass = pass && std::memcmp(rows.data(), got.data(), rows.size() * sizeof(float)) == 0;
+            if (!pass) ++fails;
+            std::printf("draft noise top %d %s\n", top, pass ? "ok" : "FAIL");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -323,6 +364,7 @@ int main() {
         return 77;
     }
     std::mt19937 g(7);
+    draft_noise(g);
     for (int width : {256, 6656, 8192}) embedding(width, g);
     for (int rows : {1, 2, 3, 5, 8, 15, 16, 17, 64, 2048}) glue(rows, g);
     for (int rows : {1, 3, 4, 6, 16})

@@ -233,6 +233,9 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+/// Add the target draw for each token to the leading rows of a draft shortlist, before the selector walks it.
+void draft_noise(float* lp, int stride, int top, int rows, uint64_t seed, uint64_t counter, float weight, void* stream);
+
 // ---- two-card tensor-parallel exchange (kernels/tp_allreduce.cu) ------------------------------------------------------
 
 struct alignas(128) TpFlag {

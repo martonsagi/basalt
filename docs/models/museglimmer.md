@@ -155,7 +155,7 @@ its start; a sampled one, or one under a grammar, keeps the regular window until
 
 With NVFP4 in tensor mode and `--spec 16`, sampled requests at `top_k=64` use shared draws by default.
 The target applies its usual filters and temperature, then adds a Gumbel draw per surviving token and picks
-the largest score. The draft tree uses the same random numbers for its first six depths to anticipate that
+the largest score. The solo draft tree and each concurrent draft path use their own request’s draws for the first six depths to anticipate that
 pick. The target still decides each token. A seed can produce different text across the two modes.
 
 To replay an older seed, open **Config** with the preset loaded and click **shared-draws = on → off**.
