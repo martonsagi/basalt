@@ -97,7 +97,7 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
     }
 }
 
-// Multi-slot starts reuse Shared::blog for lone-slot wide windows, cap concurrent rounds to 16 rows per slot, and keep
+// Multi-slot starts reuse Shared::blog for lone-slot wide windows, allow a pair of full tensor series, and keep
 // wide logprobs/redraws and interleaved batch rounds bit-exact.
 void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
     req.sessions = 2;
@@ -112,7 +112,11 @@ void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest re
     check(!ss[0]->prompt_checkpoint_rows(), "INT8 KV keeps the normal turn checkpoints");
     check(ss[0]->max_lookup_window() == 64 && ss[0]->max_window() == 16, "multi-slot keeps 16-row neural block and 64-row lookup");
     need(ss[0]->round_begin(2), "round_begin(2)");
-    check(ss[0]->window_limit(0) == 16 && ss[1]->window_limit(0) == 16, "concurrent round caps lookup width to 16");
+    const bool tensor = req.gpus.mode == program::GpuMode::Tensor;
+    const int limit = tensor ? 32 : 16;
+    check(ss[0]->window_limit(0) == limit && ss[1]->window_limit(0) == limit, "only paired tensor lookups may use 32 rows");
+    need(ss[0]->round_begin(3), "round_begin(3)");
+    check(ss[0]->window_limit(0) == 16 && ss[1]->window_limit(0) == 16, "larger rounds keep the 16-row cap");
     need(ss[0]->round_begin(1), "round_begin(1)");
     check(ss[0]->window_limit(0) == 0, "lone active slot restores wide lookup limit");
     const int vocab = (int) multi.model->desc().n_vocab;
@@ -152,13 +156,13 @@ void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest re
     check(!ss[0]->copy_logits(0, row.data()).ok() && !ss[0]->row_logprobs(0, 64, picks, 0, wide_lp.data()).ok() &&
               !ss[0]->resample_row(63, nullptr, nullptr, redraw).ok(),
           "overwriting Shared::blog invalidates another session's stale wide logits");
-    // Concurrent round: wide segments are rejected by decode_batch, while 16-row batch segments (including sampled batch_draw) match.
+    // Concurrent round: wide greedy segments are rejected by decode_batch, while 16-row batch segments (including sampled batch_draw) match.
     need(ss[0]->round_begin(2), "round_begin(2) batch");
     int32_t b_picks[2][64] = {};
     model::DecodeRequest bad[2] = {};
     bad[0].tokens = tokens, bad[0].n_tokens = 32, bad[0].pos = 0, bad[0].row_tokens = b_picks[0];
     bad[1].tokens = tokens, bad[1].n_tokens = 16, bad[1].pos = 0, bad[1].row_tokens = b_picks[1];
-    check(!ss[0]->decode_batch(ss, bad, 2).ok(), "decode_batch rejects a >16-row multi-slot segment");
+    check(!ss[0]->decode_batch(ss, bad, 2).ok(), "decode_batch rejects a wide greedy segment");
     kernels::SamplerParams sampled;
     sampled.temperature = 0.6f, sampled.seed = 19;
     model::DecodeRequest ok_req[2] = {};
@@ -171,10 +175,32 @@ void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest re
         batch_exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
     }
     check(batch_exact, "interleaved 16-row decode_batch matches regular block logits bit for bit");
+    if (tensor) {
+        sampled.temperature = 1.f;
+        sampled.top_k = 64;
+        sampled.top_p = 0.95f;
+        for (auto& r : ok_req) {
+            r.n_tokens = 32;
+            r.sampling = &sampled;
+        }
+        ok_req[0].drawn_drafts = true;
+        check(!ss[0]->decode_batch(ss, ok_req, 2).ok(), "a neural draft cannot borrow the paired head");
+        ok_req[0].drawn_drafts = false;
+        need(ss[0]->decode_batch(ss, ok_req, 2), "verify paired sampled proposals");
+        bool exact = true;
+        for (auto* slot : ss) {
+            for (int i = 0; i < 32; ++i) {
+                need(slot->copy_logits(i, row.data()), "copy paired logits");
+                exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+            }
+        }
+        check(exact, "both slices match ordinary 16-row logits bit for bit");
+    }
     ss[0]->kv_trim(0);
     need(ss[0]->kv_back(256), "kv_back after trim");
     need(ss[0]->round_begin(1), "round_begin(1) resume");
     read(*ss[0], 0, 64, picks);
+    if (tensor) check(!ss[1]->copy_logits(31, row.data()).ok(), "a new head invalidates the second slice too");
     bool resume_exact = std::memcmp(picks, ref_picks, 64 * sizeof(int32_t)) == 0;
     for (int i = 0; i < 64; ++i) {
         need(ss[0]->copy_logits(i, row.data()), "copy resumed wide logits");
