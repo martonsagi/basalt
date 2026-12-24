@@ -6,7 +6,7 @@ const preset = (modes, value = "loaded", model = "Glimmer TP2") => ({
   engine: { model, ...modes }, models: [{ id: model, status: { value } }]
 });
 assert.equal(cfgModeChange(preset({ arbitrary: "on" }), "arbitrary"), null);
-for (const key of ["shared-draws", "series-draft", "paired-trees", "prompt-checkpoints"]) {
+for (const key of ["shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "peer-prefill"]) {
   const modes = { [key.replace("-", "_")]: "on" };
   assert.equal(cfgModeChange(null, key), null);
   assert.equal(cfgModeChange(preset({}), key), null);

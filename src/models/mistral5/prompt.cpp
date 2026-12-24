@@ -3,10 +3,12 @@
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -50,6 +52,115 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
 }  // namespace
 
 static_assert(PromptPath::kMaxChunk == kGridRows, "a grid chunk is one chunk of the prompt path");
+
+// Split the choices once per layer. Both products scatter FP32 to the original (token, choice)
+// positions. The ordinary latent_combine then sees the same rows in the same order on the main card.
+struct PromptPath::PeerRead {
+    static constexpr int kSlice = 4096;   // bound peer hidden planes independently of prompt length
+    int main, peer;
+    size_t main_bytes = 0;
+    cudaStream_t stream;   // the peer's otherwise idle bounce stream
+    cudaEvent_t done, ready = nullptr;
+    std::vector<void*> local, remote;
+    uint8_t* mask = nullptr;
+    int32_t *mine = nullptr, *theirs = nullptr, *ids = nullptr;
+    const unsigned long long *up = nullptr, *down = nullptr;
+    void *input = nullptr, *latent = nullptr;
+    float* results = nullptr;
+    ExpertBufs scratch;
+
+    PeerRead(int main, int peer, cudaStream_t stream, cudaEvent_t done)
+        : main(main), peer(peer), stream(stream), done(done) {}
+
+    ~PeerRead() {
+        {
+            core::OnDevice device(peer);
+            cudaStreamSynchronize(stream);
+            for (void* p : remote) cudaFree(p);
+        }
+        if (ready) cudaEventDestroy(ready);
+        for (void* p : local) cudaFree(p);
+    }
+
+    bool open(const Geometry& g, int rows) {
+        const int pairs = rows * g.n_used;
+        const size_t count = (size_t) g.n_moe * g.n_expert;
+        const size_t planes = mx::act_bytes(rows, g.n_latent);
+        bool ok = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) == cudaSuccess;
+        const auto take = [&](size_t n) {
+            main_bytes += n;
+            return core::device_take(local, n, ok);
+        };
+        mask = (uint8_t*) take(count);
+        mine = (int32_t*) take(pairs * sizeof(int32_t));
+        theirs = (int32_t*) take(pairs * sizeof(int32_t));
+        // The tier loan can be mapped on the main card only. Keep both link endpoints outside it.
+        input = take(planes);
+        results = (float*) take((size_t) pairs * g.n_latent * sizeof(float));
+        if (!ok) return false;
+
+        core::OnDevice device(peer);
+        if (device.previous != main) return false;
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, peer) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, peer) != cudaSuccess ||
+            !core::cuda_cc_is_ours(major, minor)) return false;
+        const auto alloc = [&](size_t n) { return core::device_take(remote, n, ok); };
+        up = (const unsigned long long*) alloc(count * sizeof(void*));
+        down = (const unsigned long long*) alloc(count * sizeof(void*));
+        const int slice = std::min(rows, kSlice), capacity = slice * g.n_used;
+        latent = alloc(mx::act_bytes(slice, g.n_latent));
+        ids = (int32_t*) alloc(capacity * sizeof(int32_t));
+        scratch.sort_scr = alloc(bk::moe_sort_scratch(capacity, g.n_expert));
+        scratch.bounds = (int32_t*) alloc((g.n_expert + 1) * sizeof(int32_t));
+        scratch.blk = (int32_t*) alloc((g.n_expert + 1) * sizeof(int32_t));
+        scratch.tok = (int32_t*) alloc(capacity * sizeof(int32_t));
+        scratch.dst = (int32_t*) alloc(capacity * sizeof(int32_t));
+        scratch.xq_h = alloc(mx::act_bytes(capacity, g.n_ff_exp));
+        size_t free = 0, total = 0;
+        return ok && cudaMemGetInfo(&free, &total) == cudaSuccess && free >= 64 * kMiB;
+    }
+
+    bool tables(const std::vector<const void*>& peer_up, const std::vector<const void*>& peer_dn, cudaStream_t st) {
+        std::vector<uint8_t> owner(peer_up.size());
+        for (size_t i = 0; i < owner.size(); ++i) owner[i] = peer_up[i] != nullptr;
+        if (cudaMemcpyAsync(mask, owner.data(), owner.size(), cudaMemcpyHostToDevice, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) return false;
+        core::OnDevice device(peer);
+        const size_t bytes = owner.size() * sizeof(void*);
+        return device.previous == main &&
+               cudaMemcpyAsync((void*) up, peer_up.data(), bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+               cudaMemcpyAsync((void*) down, peer_dn.data(), bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+               cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    void launch(const Geometry& g, int layer, const int32_t* choices, int rows, bool colmajor, bool sectors, cudaStream_t st) {
+        const int pairs = rows * g.n_used;
+        const size_t offset = (size_t) layer * g.n_expert;
+        split_peer_ids(choices, mask + offset, mine, theirs, pairs, st);
+        if (cudaEventRecord(ready, st) != cudaSuccess) throw std::runtime_error("cannot record peer prompt inputs");
+        core::OnDevice device(peer);
+        if (device.previous != main || cudaStreamWaitEvent(stream, ready, 0) != cudaSuccess)
+            throw std::runtime_error("cannot wait for peer prompt inputs");
+        // The aligned latent width keeps the scale plane immediately after the code bytes.
+        const size_t width = g.n_latent;
+        const auto* codes = static_cast<const uint8_t*>(input);
+        const auto* scales = codes + rows * width;
+        for (int first = 0; first < rows; first += kSlice) {
+            const int n = std::min(rows - first, kSlice), count = n * g.n_used;
+            const size_t start = (size_t) first * g.n_used;
+            auto* dst_scales = static_cast<uint8_t*>(latent) + n * width;
+            if (cudaMemcpyPeerAsync(latent, peer, codes + first * width, main, n * width, stream) != cudaSuccess ||
+                cudaMemcpyPeerAsync(dst_scales, peer, scales + first * width / 32, main, n * width / 32, stream) != cudaSuccess ||
+                cudaMemcpyPeerAsync(ids, peer, theirs + start, main, count * sizeof(int32_t), stream) != cudaSuccess)
+                throw std::runtime_error("cannot send peer prompt inputs");
+            expert_products(g, scratch, up + offset, down + offset, latent, n, ids, n, count, results + start * width,
+                            stream, colmajor, sectors);
+        }
+        if (cudaEventRecord(done, stream) != cudaSuccess) throw std::runtime_error("cannot record peer prompt products");
+    }
+};
+
 
 PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
@@ -210,6 +321,7 @@ cudaError_t PromptPath::alloc_all() {
 
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
+    peer_.reset();
     if (copy_) cudaStreamSynchronize(copy_);
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
@@ -257,7 +369,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     tier->settle();
+    std::unique_ptr<PeerRead> pending;
     const auto fallback = [&] {
+        pending.reset();
         free_all();
         if (!restore_tier(st, err)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
@@ -265,11 +379,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         room_rows_ = kMaxChunk;
         return true;
     };
+    if (peer_read(m_.flags().peer_prefill, (int) direct_.size(), !direct_.empty() && direct_[0], rows, rows_)) {
+        auto peer = std::make_unique<PeerRead>(m_.device(), tier->peer()->device(), bounce_.st[0], bounce_.out[0]);
+        if (peer->open(g, rows_)) pending = std::move(peer);
+        else {
+            (void) cudaGetLastError();
+            basalt::log::info("basalt mistral5", "peer prompt unavailable, staging expert weights");
+        }
+    }
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
             int n = 0;
-            for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const auto src = tier->locate(l, e);
+                n += !src.dev && !(pending && src.peer);
+            }
             most = std::max(most, n);
         }
         return most;
@@ -381,6 +506,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const uint64_t loan = tier->lent_bytes();
     const bool protect = loan && loan <= savings();
     bufs_.left = protect ? 0 : loan;
+    peer_ = std::move(pending);
     stage_n_ = most;
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
@@ -428,11 +554,17 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+    std::vector<const void*> peer_up(peer_ ? up.size() : 0), peer_dn(peer_up.size());
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
+            if (peer_ && src.peer) {
+                peer_up[(size_t) l * NE + e] = src.peer;
+                peer_dn[(size_t) l * NE + e] = src.peer + L.down_off;
+                continue;
+            }
             const uint8_t* dev = src.dev;
             if (!dev) {
                 dev = tier->lent_copy(l, e, untouched);
@@ -494,6 +626,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    if (peer_) {
+        if (!peer_->tables(peer_up, peer_dn, st)) {
+            free_all();
+            err = "cannot write peer prompt tables";
+            return false;
+        }
+        w_->ex_rows = peer_->results;
+        basalt::log::info("basalt mistral5", "peer prompt active: %d rows, FP32 choice rows over P2P", rows);
+    }
     began_ = true;
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
     if (pass_cap() < asked_) room_rows_ = std::max(1, pass_cap() * rows_ / kMaxChunk) * kMaxChunk;
@@ -511,7 +652,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
-    return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
+    return work_bytes(rows_) + (staging_ ? staging_bytes() : 0) + (peer_ ? peer_->main_bytes : 0);
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
@@ -818,12 +959,20 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
-    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    void* input = peer_ ? peer_->input : route_act_;
+    mx::quantize_tokens(lat, rows, LT, LT, input, st);
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    const bool sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
+    if (peer_) {
+        peer_->launch(g, l, ids, rows, colmajor_dn, sectors, st);
+        ids = peer_->mine;
+    }
+    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), input, rows, ids, rows,
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, sectors);
+    if (peer_ && cudaStreamWaitEvent(st, peer_->done, 0) != cudaSuccess)
+        throw std::runtime_error("cannot join peer prompt products");
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         if (l + 2 < g.n_moe) issue(l + 2, rows);

@@ -213,9 +213,10 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 std::string Session::info_words() const {
     if (m_.tp2()) return m_.tp_experts()->info_words(m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
     core::ExpertTier* t = m_.tier();
+    const char* peer = t->peers().size() != 1 ? "" : m_.flags().peer_prefill ? " peer_prefill=on" : " peer_prefill=off";
     return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Nvfp4 ? "kv=nvfp4"
                                         : m_.kv_fmt() == KvFmt::Fp8   ? "kv=fp8"
-                                                                      : "kv=int8");
+                                                                      : "kv=int8") + peer;
 }
 
 Session::ExpertCounts Session::expert_counts() const {

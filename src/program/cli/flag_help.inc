@@ -121,6 +121,7 @@
 "                       The slots come from the model's KV pool, made beside one conversation of the\n"
 "                       whole --max-context, and the batch windows are sized for N: more costs more\n"
 "                       memory at start. A model of one slot takes no slot flag\n"
+"  --peer-prefill on|off  Mistral 5 Nano with one verified peer: run eligible prompt experts on the peer (default on).\n"
 "  --paired-trees on|off  Muse Glimmer NVFP4 tensor mode with --spec 16 and shared draws:\n"
 "                       verify independent draft trees for two eligible requests (default on).\n"
 "  --prompt-checkpoints on|off  Muse Glimmer tensor mode with NVFP4 KV and multiple slots: cache\n"

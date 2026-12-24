@@ -156,6 +156,8 @@ private:
     void free_all();
     uint64_t work_bytes(int R) const;
 
+    struct PeerRead;
+    std::unique_ptr<PeerRead> peer_;
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;

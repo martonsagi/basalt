@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 66b2df829052f9e703a8735bead2fa5aa54401a3ea40ff4460cd4b76a56eab69
+// table sha256 50241722a672fabd68365b91575f570584bac92f155490d5204ee793dbd0f709
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -102,6 +102,7 @@ BASALT_FLAG(no_prompt_split, "--no-prompt-split", Switch, false, false, 0x1, 0x0
 BASALT_FLAG(paired_trees, "--paired-trees", Choice, false, false, 0x400, 0x0, 0, "on|off", "--paired-trees: on or off", "basalt")
 BASALT_FLAG(peer_adapt_swaps, "--peer-adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(peer_exclusive, "--peer-exclusive", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(peer_prefill, "--peer-prefill", Choice, false, false, 0x200, 0x0, 0, "on|off", "--peer-prefill: on or off", "basalt")
 BASALT_FLAG(peer_reserve_mib, "--peer-reserve-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(plan_reclaim_mib, "--plan-reclaim-mib", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ple_delay_us, "--ple-delay-us", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")

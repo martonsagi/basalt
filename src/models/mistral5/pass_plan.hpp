@@ -6,6 +6,11 @@
 
 namespace basalt::models::mistral5 {
 
+/// Only a single chunk can skip the peer weights without giving up their reuse across chunks.
+inline bool peer_read(bool enabled, int peers, bool direct, int rows, int chunk) {
+    return enabled && peers == 1 && direct && rows > 0 && rows <= chunk;
+}
+
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {

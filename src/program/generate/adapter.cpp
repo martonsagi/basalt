@@ -440,6 +440,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
     lreq.prompt_checkpoints = o.prompt_checkpoints;
+    lreq.peer_prefill = o.peer_prefill;
     lreq.paired_trees = o.paired_trees;
     lreq.series_draft = o.series_draft;
     lreq.shared_draws = o.shared_draws;

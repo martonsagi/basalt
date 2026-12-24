@@ -173,6 +173,13 @@ rate that falls with the length.
 
 ## Two cards
 
+With one verified peer matching the build's compute capability, `peer-prefill` defaults to `on`. For reads that fit one
+prompt chunk (up to 16,384 rows), the peer computes its own routed experts and writes the FP32 results into their
+original choice slots on the main GPU. The main GPU combines them in the usual order. Larger passes reuse staged weights
+across chunks. Insufficient peer scratch space or an unverified link also selects staging. To always stage weights,
+set `"peer-prefill": "off"` on the model in Config and restart the server. This setting leaves decode and tensor mode
+unchanged. Prompt memory loans can change expert cache residency and sampled continuations.
+
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
 bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.

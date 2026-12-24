@@ -51,6 +51,13 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 }  // namespace
 
 int main() {
+    using basalt::models::mistral5::peer_read;
+    expect(peer_read(true, 1, true, R, R), 1, "one direct peer");
+    expect(peer_read(true, 1, true, R + 1, R), 0, "reuse across chunks");
+    expect(peer_read(true, 1, false, R, R), 0, "unverified link");
+    expect(peer_read(true, 0, true, R, R), 0, "single card");
+    expect(peer_read(true, 2, true, R, R), 0, "several peers");
+    expect(peer_read(false, 1, true, R, R), 0, "forced staging");
     for (const int64_t from : {0, 1, 200, 12768, R - 200, R, R + 200, 20000, 2 * R, 3 * R - 1, 3 * R, 3 * R + 5000, 7 * R + 9})
         for (const int64_t rows : {1, 300, 5000, R, R + 1, 40000, 3 * R, 100000, 9 * R + 77})
             for (const int pass : {2, 3})
