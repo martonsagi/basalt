@@ -13,6 +13,28 @@ inline bool peer_output_fits(uint64_t free, uint64_t bytes) {
     return free >= kPeerReadFloor && free - kPeerReadFloor >= bytes;
 }
 
+struct IndexSlices {
+    int rows = 0;
+    int keys = 0;
+    int parts = 0;
+};
+
+/// Three 32-row query panels at a time, keeping each score matrix within 24 MiB.
+/// A list has 'take' position/score pairs plus a count. Each level starts at a 256-byte boundary.
+inline IndexSlices index_slices(int rows, int limit, int64_t keys, int64_t scores, int take, int fan, uint64_t bytes) {
+    constexpr int width = 96, slice = 65536;
+    if (limit < width || rows < width || scores < width * slice || take <= 0 || take > slice || fan < 2) return {};
+    if (keys <= 2 * slice || keys > INT32_MAX) return {};
+    const int parts = 1 + (int) ((keys - 1) / slice);
+    const int groups = parts > fan ? 1 + (parts - 1) / fan : 0;
+    auto list_bytes = [&](int n) {
+        const uint64_t item = sizeof(uint64_t) * (uint64_t) take + sizeof(int);
+        return ((uint64_t) width * n * item + 255) & ~uint64_t{255};
+    };
+    if (list_bytes(parts) + list_bytes(groups) > bytes) return {};
+    return {width, slice, parts};
+}
+
 /// Only a single chunk can skip the peer weights without giving up their reuse across chunks.
 inline bool peer_read(bool enabled, int peers, bool direct, int rows, int chunk) {
     return enabled && peers == 1 && direct && rows > 0 && rows <= chunk;

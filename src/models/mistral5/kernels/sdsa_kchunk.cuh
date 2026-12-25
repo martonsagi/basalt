@@ -23,7 +23,7 @@ void idx_topk_kchunk(const float* scores, int64_t ld, const int32_t* pos, int ro
     const cudaStream_t st = (cudaStream_t) stream;
     auto* cand = static_cast<uint64_t*>(scratch);
     auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
-    const dim3 cgrid(1u, (unsigned) rows);
+    const dim3 cgrid(kc < 0 ? (unsigned) chunks : 1u, (unsigned) rows);
     if (two_sweep_select_fits()) {
         bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos,
                        top_k, k_chunk, chunks, cand, count, kc);

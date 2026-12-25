@@ -11,6 +11,7 @@
 // gather never lands in the plane the current exchange's products read.
 #pragma once
 
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_tp2_helpers.hpp"
 
 #include <cmath>
@@ -312,6 +313,38 @@ inline SpNext sp_next_of(const std::vector<BlockWeights>& blocks, int bi) {
     return n;
 }
 
+// The previous block has finished with the GDP output and the residual update. With queries in
+// sp_idx_pack, only one of those two buffers holds packed keys. Borrow the other until the attention
+// output projection. If a complete panel or its lists do not fit, use the normal row passes.
+inline IndexSlices sp_index_slices(const SpCtx& c, int nr, int step, const uint32_t* keys, const float* queries,
+                                   void*& scratch) {
+    const auto& p = c.p;
+    const auto& w = p.w;
+    const auto& g = c.m.local_geo();
+    if (!c.m.tensor_peer_prefill() || !keys || queries != reinterpret_cast<const float*>(p.sp_idx_pack)) return {};
+    const bool in_go = keys == reinterpret_cast<const uint32_t*>(w.go);
+    if (!in_go && keys != reinterpret_cast<const uint32_t*>(w.upd)) return {};
+    const int64_t cols = in_go ? g.n_embd : std::max<int64_t>(g.gdp.out_cols(), (int64_t) g.idx_heads * g.idx_dim);
+    scratch = in_go ? w.upd : w.go;
+    const uint64_t room = (uint64_t) w.R * cols * sizeof(float);
+    return index_slices(nr, step, c.pos_end, w.score_cap, g.top_k, kIdxTopkMergeFan, room);
+}
+
+inline void sp_select_slices(const SpCtx& c, const IndexSlices& s, const uint32_t* keys, const float* queries,
+                             const int32_t* pos, int offset, int rows, int32_t* out, void* scratch) {
+    const auto& w = c.p.w;
+    const auto& g = c.m.local_geo();
+    const float* q = queries + (size_t) offset * g.idx_dim;
+    const float* weights = w.qw + (size_t) offset * g.idx_heads;
+    for (int i = 0; i < s.parts; ++i) {
+        const int start = i * s.keys;
+        const int num = (int) std::min<int64_t>(s.keys, c.pos_end - start);
+        idx_panel_scores_kchunk(q, weights, pos + offset, rows, g.top_k, keys, start, num, w.scores, s.keys, c.st);
+        idx_topk_kchunk(w.scores, s.keys, pos + offset, rows, g.top_k, s.keys, i, s.parts, scratch, c.st);
+    }
+    idx_topk_kchunk_merge(pos + offset, rows, g.top_k, s.keys, s.parts, out, scratch, c.st);
+}
+
 /// One block of the current chunk; `next` is what its last residual write emits (sp_run_blocks).
 inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int bi, const SpNext& next) {
     const Mistral5Model& m = c.m;
@@ -478,9 +511,19 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
-        for (int g0 = 0; g0 < nr; g0 += attn_pass) {
-            const int gn = std::min(attn_pass, nr - g0);
-            for (int o = 0; o < gn; o += pass) {
+        void* scratch = nullptr;
+        const auto slices = sp_index_slices(c, nr, attn_pass, k_panels, q_panels, scratch);
+        const int step = slices.rows ? attn_pass / slices.rows * slices.rows : attn_pass;
+        for (int g0 = 0; g0 < nr; g0 += step) {
+            const int gn = std::min(step, nr - g0);
+            int o = 0;
+            while (slices.rows && gn - o >= 32) {
+                const int count = std::min(slices.rows, (gn - o) / 32 * 32);
+                sp_select_slices(c, slices, k_panels, q_panels, pos, g0 + o, count,
+                                 w.sel + (size_t) o * g.top_k, scratch);
+                o += count;
+            }
+            for (; o < gn; o += pass) {
                 const int nn = std::min(pass, gn - o);
                 score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k, c.pos_end, nr,
                                    c.kb, w.scores, st);

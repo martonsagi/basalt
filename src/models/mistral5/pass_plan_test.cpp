@@ -58,6 +58,25 @@ int main() {
     expect(peer_output_fits(kPeerReadFloor + packed - 1, packed), 0, "write directly");
     expect(peer_output_fits(kPeerReadFloor + packed, packed), 1, "return complete rows");
     expect(peer_output_fits(UINT64_MAX, UINT64_MAX), 0, "peer reserve overflow");
+    using basalt::models::mistral5::index_slices;
+    constexpr int stripe = 65536, queries = 96;
+    auto list_bytes = [](int parts) {
+        return (uint64_t(queries) * parts * (2048 * sizeof(uint64_t) + sizeof(int)) + 255) & ~uint64_t{255};
+    };
+    auto plan = [](int rows, int width, int64_t keys, uint64_t room) {
+        return index_slices(rows, width, keys, queries * stripe, 2048, 8, room);
+    };
+    expect(plan(96, 96, 2 * stripe, list_bytes(2)).parts, 0, "ordinary row passes");
+    expect(plan(96, 96, 2 * stripe + 1, list_bytes(3)).parts, 3, "one key in the last part");
+    expect(plan(95, 96, 3 * stripe, list_bytes(3)).parts, 0, "short input");
+    expect(plan(96, 95, 3 * stripe, list_bytes(3)).parts, 0, "attention row limit");
+    expect(plan(96, 96, 3 * stripe, list_bytes(3) - 1).parts, 0, "aligned lists do not fit");
+    expect(plan(16384, 2048, 4 * stripe, list_bytes(4)).keys, stripe, "key range");
+    expect(plan(16384, 2048, 8 * stripe, list_bytes(8)).parts, 8, "one merge level");
+    expect(plan(96, 96, 8 * stripe + 1, list_bytes(9) + list_bytes(2) - 1).parts, 0, "account for merge groups");
+    expect(plan(96, 96, 8 * stripe + 1, list_bytes(9) + list_bytes(2)).parts, 9, "two merge levels");
+    expect(plan(96, 96, 1048576, list_bytes(16) + list_bytes(2)).parts, 16, "full context");
+    expect(index_slices(96, 96, 1048576, 96 * stripe - 1, 2048, 8, UINT64_MAX).parts, 0, "score capacity");
     using basalt::models::mistral5::peer_read;
     using basalt::models::mistral5::tensor_grid_rows;
     using basalt::models::mistral5::tensor_window_cutoff;

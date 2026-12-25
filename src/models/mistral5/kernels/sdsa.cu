@@ -778,29 +778,9 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
             bk::launch_pdl(idx_topk_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
         }
     } else {
-        auto* cand = static_cast<uint64_t*>(scratch);
-        auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
-        const dim3 cgrid((unsigned) chunks, (unsigned) rows);
-        if (two_sweep_select_fits()) {
-            bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
-                           chunk, chunks, cand, count, -1);
-        } else {
-            bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
-                           chunks, cand, count, -1);
-        }
-        if (chunks > kTopMergeFan) {
-            const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
-            const size_t listed = ((size_t) rows * chunks * (top_k * sizeof(uint64_t) + sizeof(int)) + 255) & ~(size_t) 255;
-            auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
-            auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
-            bk::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads), 0, st, pos,
-                           top_k, chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount);
-            bk::launch_pdl(idx_topk_merge_groups_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, groups,
-                           (const uint64_t*) gcand, (const int*) gcount, sel);
-        } else {
-            bk::launch_pdl(idx_topk_merge_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, chunks,
-                           (const uint64_t*) cand, (const int*) count, sel);
-        }
+        idx_topk_kchunk(scores, ld, pos, rows, top_k, chunk, -1, chunks, scratch, st);
+        idx_topk_kchunk_merge(pos, rows, top_k, chunk, chunks, sel, scratch, st);
+        return;
     }
     check("idx_topk");
 }

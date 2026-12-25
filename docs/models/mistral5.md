@@ -192,7 +192,9 @@ On a tensor pair with P2P, NVFP4 KV and experts in RAM, the same switch controls
 A multi-slot server can group up to two grid intervals while no other request runs. A short tail can ride with the
 last group. A new request may wait until the end of that group. With several requests running, the usual 16,384-row
 grid applies. With a wide verification window the server can also read up to 1,536 rows in windows, so it only fetches
-the selected experts. Set `peer-prefill` to `off` to restore the previous prompt
+the selected experts. On very long reads, the tensor indexer can score a group of rows against successive key ranges
+and merge the selected positions. This reuses the existing prompt buffers. If the candidate lists do not
+fit, the indexer keeps its original row grouping. Set `peer-prefill` to `off` to restore the previous prompt
 schedule on a tensor pair. The token sequence at a fixed seed can change when a different kernel reads the prompt.
 
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With

@@ -311,7 +311,8 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
 /// Both k_offset and ld must be multiples of 128 and ld must hold k_count entries.
 void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                              const uint32_t* keys, int k_offset, int k_count, float* scores, int64_t ld, void* stream);
-/// Select top_k candidates for K-chunk index `kc` from scores [rows][ld] holding keys [kc*k_chunk, (kc+1)*k_chunk).
+/// Select candidates for range kc from scores [rows][ld] holding keys [kc*k_chunk, (kc+1)*k_chunk).
+/// With kc = -1, scores holds full rows. Launch one block for each range in each row.
 void idx_topk_kchunk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int k_chunk, int kc,
                      int chunks, void* scratch, void* stream);
 /// Merge K-chunk candidate lists into sel [rows][top_k] in ascending position order (bit-identical to idx_topk).
