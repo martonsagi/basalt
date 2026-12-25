@@ -183,6 +183,10 @@ public:
     // --gpu-mode tensor: the pair's link, the second card's thread, the launch gate and the exchanges' sync pairs (decode
     // window, the routed latent beside it, the drafter, the prompt).
     basalt::kernels::TpLink tp_link() const { return tp_link_; }
+    bool tensor_peer_prefill() const {
+        return tp2() && flags().peer_prefill && kv_fmt() == KvFmt::Nvfp4 &&
+               tp_link() == basalt::kernels::TpLink::P2P && experts_off();
+    }
     TpWorker& tp_worker() const { return *tp_worker_; }
     TpLaunchGate& tp_gate() const { return tp_gate_; }
     basalt::kernels::TpSync& tp_dec(int rank) { return tp_dec_[rank]; }

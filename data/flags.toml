@@ -225,8 +225,8 @@ vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flas
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
 peer-prefill.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", models = ["mistral5"], error = "--peer-prefill: on or off"}
-peer-prefill.help = "Mistral 5 Nano with one verified peer: run eligible prompt experts on the peer (default on)."
-peer-prefill.doc = {type = "`on`, `off`", default = "`on`", text = "Mistral 5 Nano in peer mode. Let one verified peer compute its own routed experts for short prompt reads when space permits. Set `off` and reload the engine to stage their weights on the main card for every read."}
+peer-prefill.help = "Mistral 5 Nano: offload prompt experts to a peer, or group reads\non an NVFP4 KV tensor pair with P2P (default on)."
+peer-prefill.doc = {type = "`on`, `off`", default = "`on`", text = "Mistral 5 Nano. In peer mode, let one verified peer compute its own routed experts for short reads when space permits. On a P2P tensor pair with NVFP4 KV and experts in RAM, reuse staged weights across longer reads and evaluate short prompts in wide windows when available. Grouping a read can delay the next admission or change a sampled reply at the same seed. Set `off` and reload the engine to restore the previous prompt schedule."}
 
 paired-trees.flag = {value = "on|off", type = "choice", choices = ["on", "off"], default = "on", models = ["museglimmer"], error = "--paired-trees: on or off"}
 paired-trees.help = "Muse Glimmer NVFP4 tensor mode with --spec 16 and shared draws:\nverify independent draft trees for two eligible requests (default on)."

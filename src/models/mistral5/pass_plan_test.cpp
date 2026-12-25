@@ -52,6 +52,14 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 
 int main() {
     using basalt::models::mistral5::peer_read;
+    using basalt::models::mistral5::tensor_grid_rows;
+    using basalt::models::mistral5::tensor_window_cutoff;
+    expect(tensor_grid_rows(0, 1, true), 0, "ungrouped single slot");
+    expect(tensor_grid_rows(R, 4, false), R, "regular slot grid");
+    expect(tensor_grid_rows(R, 4, true), 2 * R, "idle tensor pair");
+    expect(tensor_window_cutoff(320, false, true), 320, "regular window cutoff");
+    expect(tensor_window_cutoff(320, true, false), 320, "narrow verification");
+    expect(tensor_window_cutoff(320, true, true), 1536, "wide tensor verification");
     expect(peer_read(true, 1, true, R, R), 1, "one direct peer");
     expect(peer_read(true, 1, true, R + 1, R), 0, "reuse across chunks");
     expect(peer_read(true, 1, false, R, R), 0, "unverified link");

@@ -182,8 +182,15 @@ With one verified peer matching the build's compute capability, `peer-prefill` d
 prompt chunk (up to 16,384 rows), the peer computes its own routed experts and writes the FP32 results into their
 original choice slots on the main GPU. The main GPU combines them in the usual order. Larger passes reuse staged weights
 across chunks. Insufficient peer scratch space or an unverified link also selects staging. To always stage weights,
-set `"peer-prefill": "off"` on the model in Config and restart the server. This setting leaves decode and tensor mode
-unchanged. Prompt memory loans can change expert cache residency and sampled continuations.
+set `"peer-prefill": "off"` on the model in Config and restart the server. Prompt memory loans can change
+expert cache residency and sampled continuations.
+
+On a tensor pair with P2P, NVFP4 KV and experts in RAM, the same switch controls how a single request reads a prompt.
+A multi-slot server can group up to two grid intervals while no other request runs. A short tail can ride with the
+last group. A new request may wait until the end of that group. With several requests running, the usual 16,384-row
+grid applies. With a wide verification window the server can also read up to 1,536 rows in windows, so it only fetches
+the selected experts. Set `peer-prefill` to `off` to restore the previous prompt
+schedule on a tensor pair. The token sequence at a fixed seed can change when a different kernel reads the prompt.
 
 `--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
 one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the

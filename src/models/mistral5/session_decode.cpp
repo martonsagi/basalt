@@ -214,7 +214,11 @@ std::string Session::info_words() const {
     const char* kv = m_.kv_fmt() == KvFmt::Nvfp4 ? "kv=nvfp4" : m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8";
     const char* series = !series_supported(m_.kv_fmt(), m_.drafts(), m_.flags()) ? ""
                          : series_enabled() ? " series_draft=on" : " series_draft=off";
-    if (m_.tp2()) return m_.tp_experts()->info_words(kv) + series;
+    if (m_.tp2()) {
+        const char* peer = m_.kv_fmt() != KvFmt::Nvfp4 || m_.tp_link() != bk::TpLink::P2P || !m_.experts_off() ? ""
+                           : m_.tensor_peer_prefill() ? " peer_prefill=on" : " peer_prefill=off";
+        return m_.tp_experts()->info_words(kv) + series + peer;
+    }
     core::ExpertTier* t = m_.tier();
     const char* peer = t->peers().size() != 1 ? "" : m_.flags().peer_prefill ? " peer_prefill=on" : " peer_prefill=off";
     return core::tier_info_words({&t, 1}, kv) + peer + series;

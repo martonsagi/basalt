@@ -11,6 +11,18 @@ inline bool peer_read(bool enabled, int peers, bool direct, int rows, int chunk)
     return enabled && peers == 1 && direct && rows > 0 && rows <= chunk;
 }
 
+/// An idle tensor pair can reuse the staged experts over a bounded group of chunks. Once
+/// another request starts, the scheduler again yields to it at each ordinary grid boundary.
+inline int tensor_grid_rows(int grid, int slots, bool direct) {
+    return direct && slots > 1 ? 2 * grid : grid;
+}
+
+/// At small prompt sizes a full pass spends more time staging cold experts than
+/// wide verification windows spend evaluating just the selected experts.
+inline int tensor_window_cutoff(int ordinary, bool direct, bool wide) {
+    return direct && wide ? 1536 : ordinary;
+}
+
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
 /// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
 inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {

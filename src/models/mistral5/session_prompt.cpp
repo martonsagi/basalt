@@ -115,7 +115,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
 int Session::prefill_alone_rows() const {
-    return m_.slots() > 1 && !m_.tp2() ? prompt_->pass_rows() : prefill_window_rows();   // (the tensor pair has a path of its own)
+    if (m_.tp2()) return tensor_grid_rows(prefill_window_rows(), m_.slots(), m_.tensor_peer_prefill());
+    return m_.slots() > 1 ? prompt_->pass_rows() : prefill_window_rows();
 }
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
@@ -124,7 +125,8 @@ int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGri
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    const int ordinary = m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    return tensor_window_cutoff(ordinary, m_.tensor_peer_prefill(), w_.R == kSoloRows);
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
