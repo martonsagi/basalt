@@ -2,6 +2,7 @@
 // whole CUDA encoder against the CPU encoder on an image.
 //
 //   vision_cuda_parity kernels
+//   vision_cuda_parity stream <model.basalt | mmproj.gguf>
 //   vision_cuda_parity encoder <mmproj.gguf> <image>
 //   vision_cuda_parity video <model.basalt | mmproj.gguf> <clip>
 //
@@ -394,17 +395,60 @@ std::vector<float> embed_of(CpuEncoder& enc, const std::vector<float>& patches, 
     return e;
 }
 
-int run_video(const char* model, const char* clip) {
-    std::string err;
-    basalt::core::ModelFile file;
+bool open_projector(const char* model, basalt::core::ModelFile& file, Mmproj& mp, std::string& err) {
     basalt::core::FileRange range(model);
     const std::string m = model;
     if (m.size() > 7 && m.compare(m.size() - 7, 7, ".basalt") == 0) {
-        if (!file.open(m, err) || file.range("vision/mmproj").empty()) { std::printf("no vision/mmproj in %s %s\n", model, err.c_str()); return 2; }
+        if (!file.open(m, err)) return false;
         range = file.range("vision/mmproj");
+        if (range.empty()) { err = "no vision/mmproj in " + m; return false; }
     }
+    return mp.open(range, err);
+}
+
+int run_stream(const char* model) {
+    std::string err;
+    basalt::core::ModelFile file;
     Mmproj mp;
-    if (!mp.open(range, err)) { std::printf("%s\n", err.c_str()); return 2; }
+    if (!open_projector(model, file, mp, err)) { std::printf("%s\n", err.c_str()); return 2; }
+    CudaEncoder full, streamed;
+    if (!full.init(mp, 1024, err) || !streamed.stage(mp, true, err, true) || !streamed.create(err)) {
+        std::printf("encoder startup: %s\n", err.c_str());
+        return 2;
+    }
+    for (const Size sz : {Size{256, 256}, Size{896, 448}, Size{1024, 1024}, Size{256, 256}}) {
+        const int rows = sz.w / 32 * (sz.h / 32);
+        const size_t bytes = streamed.arena_bytes(rows);
+        std::printf("stream %d rows: %zu vs %zu bytes\n", rows, bytes, full.arena_bytes(rows));
+        if (bytes >= full.arena_bytes(rows)) return 1;
+        void* buf = nullptr;
+        CHECK(cudaMalloc(&buf, bytes));
+        if (streamed.attach(buf, bytes - 1, rows, err)) return 1;
+        err.clear();
+        if (!streamed.attach(buf, bytes, rows, err)) { std::printf("attach: %s\n", err.c_str()); return 2; }
+        for (const int width : {768, 1536, 768}) {
+            const auto patches = randn((size_t) rows * 4 * width, 0.5f);
+            std::vector<float> ref, out;
+            if (!full.encode(patches, sz, ref) || !streamed.encode(patches, sz, out)) {
+                std::printf("encode: %s %s\n", full.last_error().c_str(), streamed.last_error().c_str());
+                return 2;
+            }
+            if (ref.empty() || out.size() != ref.size() || std::memcmp(ref.data(), out.data(), out.size() * sizeof(float))) {
+                std::printf("mismatch at %d rows, patch width %d\n", rows, width);
+                return 1;
+            }
+        }
+        streamed.detach();
+        CHECK(cudaFree(buf));
+    }
+    return 0;
+}
+
+int run_video(const char* model, const char* clip) {
+    std::string err;
+    basalt::core::ModelFile file;
+    Mmproj mp;
+    if (!open_projector(model, file, mp, err)) { std::printf("%s\n", err.c_str()); return 2; }
     Video v;
     if (!read_video(clip, VideoOptions{}, v, err)) { std::printf("%s\n", err.c_str()); return 2; }
     const Size sz = v.canvas;
@@ -499,12 +543,14 @@ int main(int argc, char** argv) {
         test_embed_rope_qkv();
         test_elementwise();
         test_attention();
+    } else if (argc >= 3 && !std::strcmp(argv[1], "stream")) {
+        if (run_stream(argv[2]) != 0) return 2;
     } else if (argc >= 4 && !std::strcmp(argv[1], "encoder")) {
         if (run_encoder(argv[2], argv[3]) != 0) return 2;
     } else if (argc >= 4 && !std::strcmp(argv[1], "video")) {
         if (run_video(argv[2], argv[3]) != 0) return 2;
     } else {
-        std::fprintf(stderr, "usage: vision_cuda_parity kernels | encoder <mmproj.gguf> <image> | video <model.basalt | mmproj.gguf> <clip>\n");
+        std::fprintf(stderr, "usage: vision_cuda_parity kernels | stream <model.basalt | mmproj.gguf> | encoder <mmproj.gguf> <image> | video <model.basalt | mmproj.gguf> <clip>\n");
         return 2;
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);

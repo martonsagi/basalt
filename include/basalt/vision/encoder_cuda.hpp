@@ -30,7 +30,8 @@ public:
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
     /// When `pinned` is requested and the driver refuses page-locked memory, `stage` logs a warning and falls back to
     /// pageable host memory.
-    bool stage(const Mmproj& mp, bool pinned, std::string& err);
+    /// With stream_layers, the patch encoder uploads two layers at a time from the host image.
+    bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream_layers = false);
     bool create(std::string& err);
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).

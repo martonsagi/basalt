@@ -115,6 +115,7 @@ struct CudaEncoder::Impl {
     // stream through two device slots, each copied in while the layer before it runs: the region holds the weights before the
     // layers, two layers and the work buffers
     bool pool = false;
+    bool stream_layers = false;
     size_t o_layers = 0, layer_bytes = 0;      // the layers' first byte in the image, one layer's bytes
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t copied[2] = {}, done[2] = {};  // a slot's layer is in; the layer in a slot is spent
@@ -175,8 +176,8 @@ struct CudaEncoder::Impl {
         for (cudaEvent_t ev : {copied[0], copied[1], done[0], done[1]})
             if (ev) cudaEventDestroy(ev);
     }
-    // the weight bytes the device region holds: the pooled tower's head and two layer slots, else the whole image
-    size_t dev_weights() const { return pool ? o_layers + 2 * layer_bytes : wbytes; }
+    // Streamed towers keep only the head and two alternating layer slots on the device.
+    size_t dev_weights() const { return stream_layers ? o_layers + 2 * layer_bytes : wbytes; }
     void release_image() {
         if (!image) return;
         if (image_pinned) {
@@ -283,10 +284,11 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool pinned, std::string& e) {
+    bool stage(const Mmproj& m, bool pinned, std::string& e, bool stream_weights = false) {
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
+        stream_layers = pool || (stream_weights && !cls && h.layers > 2);
         K = pool ? h.merge : 2;
         if (pool && (K < 2 || h.rope_theta <= 0.f)) {
             e = "unexpected projector hyper-parameters";
@@ -333,6 +335,7 @@ struct CudaEncoder::Impl {
         o_bm2 = take((size_t) proj * 4);
         o_wm0 = take((size_t) 4 * E * 4 * E * 2);
         o_wm2 = take((size_t) 4 * E * proj * 2);
+        o_layers = cur;
         LO.assign(layers, {});
         for (LayerOff& y : LO) {
             y.ln1w = take(E * 4); y.ln1b = take(E * 4); y.ln2w = take(E * 4); y.ln2b = take(E * 4);
@@ -340,6 +343,7 @@ struct CudaEncoder::Impl {
             y.wqkv = take((size_t) 3 * E * E * 2); y.wo = take((size_t) E * E * 2);
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
+        layer_bytes = (cur - o_layers) / (size_t) layers;
         wbytes = cur;
         if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
@@ -596,7 +600,7 @@ struct CudaEncoder::Impl {
         wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
         wpatch16 = (__nv_bfloat16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
         stdb = (float*) at(o_stdb); stds = (float*) at(o_stds);
-        L.resize(pool ? 2 : layers);   // the pooled tower's two slots, laid out as its first layer
+        L.resize(stream_layers ? 2 : layers);
         for (int l = 0; l < (int) L.size(); ++l) {
             LayerOff o = LO[pool ? 0 : l];
             if (pool)
@@ -618,7 +622,7 @@ struct CudaEncoder::Impl {
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
-        CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(arena, image, stream_layers ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
             CK(cudaMemsetAsync(qh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
@@ -664,10 +668,26 @@ struct CudaEncoder::Impl {
             return false;
         }
         own = base;
-        if (!pool) release_image();   // the weights are on the device (the pooled tower's layers stream from the image)
+        if (!stream_layers) release_image();   // all weights are on the device
         return true;
     }
     void* own = nullptr;   // the arena `init` allocated
+
+    // Every layer starts with ln1w. Refill a slot only after its last product has read it.
+    bool issue_layer(int l) {
+        const int sl = l & 1;
+        CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
+        CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
+        CK(cudaEventRecord(copied[sl], copy_stream));
+        return true;
+    }
+    bool prime_layers() {
+        return issue_layer(0) && (layers < 2 || issue_layer(1));
+    }
+    bool advance_layer(int l) {
+        CK(cudaEventRecord(done[l & 1], stream));
+        return l + 2 >= layers || issue_layer(l + 2);
+    }
 
     bool run(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
         if (cls || pool) { fail("this projector reads a picture, not patch rows"); return false; }
@@ -712,8 +732,11 @@ struct CudaEncoder::Impl {
         if (!hy4) launch_rope_table(rope, n, gx, stream);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
+        StreamSyncOnFail upload{stream_layers ? copy_stream : nullptr};
+        if (stream_layers && !prime_layers()) return false;
         for (int l = 0; l < layers; ++l) {
-            const Layer& y = L[l];
+            const Layer& y = L[stream_layers ? l & 1 : l];
+            if (stream_layers) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
@@ -727,6 +750,7 @@ struct CudaEncoder::Impl {
             launch_bias_gelu(g, y.bup, act, n, F, stream);
             if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
             launch_bias_residual(x, g, y.bdown, n, E, stream);
+            if (stream_layers && !advance_layer(l)) return false;
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
         if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
@@ -742,6 +766,7 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         CK(cudaGetLastError());
+        upload.ok = true;
         guard.ok = true;
         if (tap) tap("out", out.data(), out.size());
         return true;
@@ -857,16 +882,8 @@ struct CudaEncoder::Impl {
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         launch_rope_pool(rope, n, gx, K, theta, stream);
         const float scale_log2 = 1.4426950408889634f;   // unscaled scores
-        // layer l into slot l % 2 once the layer before it there is spent
-        auto issue = [&](int l) {
-            const int sl = l & 1;
-            CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
-            CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
-            CK(cudaEventRecord(copied[sl], copy_stream));
-            return true;
-        };
-        for (int l = 0; l < std::min(layers, 2); ++l)
-            if (!issue(l)) return false;
+        StreamSyncOnFail upload{copy_stream};
+        if (!prime_layers()) return false;
         for (int l = 0; l < layers; ++l) {
             const Layer& y = L[l & 1];
             CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
@@ -881,8 +898,7 @@ struct CudaEncoder::Impl {
             launch_gelu_gate(g, act, n, F, stream);
             if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
             launch_norm_residual(x, g, y.fpost, n, eps, stream);
-            CK(cudaEventRecord(done[l & 1], stream));
-            if (l + 2 < layers && !issue(l + 2)) return false;
+            if (!advance_layer(l)) return false;
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
         launch_pool_finish(x, stdb, stds, act, m, K, eps, stream);
@@ -892,6 +908,7 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         CK(cudaGetLastError());
+        upload.ok = true;
         guard.ok = true;
         if (tap) tap("out", out.data(), out.size());
         return true;
@@ -920,7 +937,9 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
     return impl_->run_cls(img, out, tap);
 }
 
-bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
+bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err, bool stream_layers) {
+    return impl_->stage(mp, pinned, err, stream_layers);
+}
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
