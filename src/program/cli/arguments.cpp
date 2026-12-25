@@ -287,6 +287,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::prompt_checkpoints: o.prompt_checkpoints = text == "on"; break;
+    case Flag::compact_sampling: o.compact_sampling = text == "on"; break;
     case Flag::peer_prefill: o.peer_prefill = text == "on"; break;
     case Flag::paired_trees: o.paired_trees = text == "on"; break;
     case Flag::series_draft: o.series_draft = text == "on"; break;

@@ -941,7 +941,7 @@ class Startup(unittest.TestCase):
 
     def test_preset_switches_use_explicit_modes(self):
         from serve.config import engine_words
-        for key in ("shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "peer-prefill"):
+        for key in ("shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "compact-sampling", "peer-prefill"):
             for mode in ("on", "off"):
                 self.assertEqual(engine_words(key, mode), ["--" + key, mode])
             for bad in (False, True, 0, "disabled", ["off"]):

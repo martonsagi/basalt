@@ -121,6 +121,8 @@
 "                       The slots come from the model's KV pool, made beside one conversation of the\n"
 "                       whole --max-context, and the batch windows are sized for N: more costs more\n"
 "                       memory at start. A model of one slot takes no slot flag\n"
+"  --compact-sampling on|off  Mistral 5 NVFP4 KV tensor pair with P2P: rescore the min-p tail\n"
+"                       and try compact draws on a lone request (default on).\n"
 "  --peer-prefill on|off  Mistral 5 Nano: offload prompt experts to a peer, or group reads\n"
 "                       on an NVFP4 KV tensor pair with P2P (default on).\n"
 "  --paired-trees on|off  Muse Glimmer NVFP4 tensor mode with --spec 16 and shared draws:\n"

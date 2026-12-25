@@ -600,7 +600,7 @@ void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, c
 }
 
 void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block,
-                       bool use_vhead) {
+                       int use_vhead) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const cudaStream_t side = rank == 0 ? side_ : r1_.side;
     const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev;
@@ -766,10 +766,12 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         bk::native_quantize_q8_1(hx, w.xq, E, head, st);
         // use_vhead holds on both ranks or neither (forward_tp2), so both run the all-max's epoch. Each shard's cutoff
         // bounds the whole vocabulary's 64th approximate logit: the larger one spares GPU 1's lower-logit half most of
-        // its rescoring and still rescores every row the whole head's top 64 can come from.
+        // its rescoring and still covers the global top 64. For min-p, a global survivor must
+        // also be within the same depth of the peak on its own shard.
         static_assert(bk::kMxVheadMaxCols <= bk::kTpAllmaxMax, "a verify head's cutoffs fit one all-max");
         auto vhead = [&](float* y, int n, int64_t ld) {
-            bk::mx_vhead_score(m_.vproxy(rank), w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld);
+            bk::mx_vhead_score(m_.vproxy(rank), w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld,
+                               use_vhead == 2 ? kVheadDepth : 0.0f);
             bk::tp_allmax_f32(bk::mx_vhead_cutoffs(vhead_scr_[rank]), head, sync, st);
             bk::mx_vhead_rescore(m_.head(rank).w, w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld);
         };
@@ -813,11 +815,14 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     // both ranks or neither: the split head's all-max is an epoch of the pair's ring
-    const bool use_vhead = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
+    const bool can_proxy = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
                            vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head) &&
                            bk::mx_vhead_supported(g_.n_embd, (int) m_.head(1).rows, head);
+    // keep_mode == 0 gathers every row. The wider rescore covers the min-p tail without capping top-k.
+    const int use_vhead = !can_proxy ? 0 : keep_mode == 0 ? 2 : 1;
+    static_assert(kSoloRows < 64);
     const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (div ? 1 : 0) << 16) |
-                         ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
+                         ((uint64_t) use_vhead << 14) | ((uint64_t) head << 8) | (uint64_t) rows;
 
     // Eagerly capture each distinct kernel-instantiation shape (rows, head, vhead, div, and SDSA key-regime switches)
     // once so CUDA lazy module loading completes inside cudaStreamBeginCapture before any spinning TP=2 all-reduce runs;

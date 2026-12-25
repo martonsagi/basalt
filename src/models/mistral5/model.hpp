@@ -12,6 +12,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/head_policy.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
@@ -27,8 +28,6 @@ namespace basalt::models::mistral5 {
 
 // A single session can use a wider verification window. Batch windows keep the per-slot record stride.
 constexpr int kSoloRows = 2 * kRows;
-// The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.
-constexpr float kVheadDepth = 7.0f;
 static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
@@ -187,6 +186,10 @@ public:
         return tp2() && flags().peer_prefill && kv_fmt() == KvFmt::Nvfp4 &&
                tp_link() == basalt::kernels::TpLink::P2P && experts_off();
     }
+    bool can_compact() const {
+        return tp2() && kv_fmt() == KvFmt::Nvfp4 && tp_link() == basalt::kernels::TpLink::P2P;
+    }
+    bool compact_sampling() const { return can_compact() && flags().compact_sampling; }
     TpWorker& tp_worker() const { return *tp_worker_; }
     TpLaunchGate& tp_gate() const { return tp_gate_; }
     basalt::kernels::TpSync& tp_dec(int rank) { return tp_dec_[rank]; }

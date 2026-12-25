@@ -10,7 +10,6 @@
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -35,29 +34,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        const bool no_modifiers =
-            draws_.bias() == nullptr &&
-            (r.sampling == nullptr ||
-             (r.sampling->logit_bias == nullptr && r.sampling->allow_mask == nullptr &&
-              r.sampling->top_ids == nullptr &&
-              (r.sampling->penalty_last_n == 0 ||
-               (r.sampling->penalty_repeat == 1.0f && r.sampling->penalty_freq == 0.0f &&
-                r.sampling->penalty_present == 0.0f))));
-        const bool want_greedy_only =
-            want && !(last && r.logits) && no_modifiers &&
-            (r.history == nullptr || r.history_len == 0) &&
-            (r.sampling == nullptr ||
-             ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
-        // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
-        // MMVQ whenever logits are returned, modifiers/masks/penalties apply, or top_k is unbounded.
-        // (request_prefill sets draw_drafts on every unseeded request; greedy and top_k <= 64 remain exact.)
-        const bool vhead_safe =
-            want_greedy_only ||
-            (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
-             r.sampling->top_k > 0 && r.sampling->top_k <= bk::kSamplerNarrowMax);
+        const auto [want_greedy_only, vhead_safe, to_depth] =
+            plan_head(r.sampling, want && !(last && r.logits), draws_.bias() != nullptr, r.history && r.history_len);
         if (m_.tp2()) {
             const int keep_mode = want_greedy_only ? 1 : (vhead_safe ? std::max(2, r.sampling->top_k) : 0);
-            const bool exact_logits = !vhead_safe;
+            const bool exact_logits = !vhead_safe && !(to_depth && m_.compact_sampling());
             // draft-in-verify (session_internal.hpp): a whole window of picked rows whose MTP cache draft_begin_tp2 left
             // holding every position before it; greedy picks run its MTP rows in the window's graph. Drawn picks would run
             // them in a graph of their own after draw(), its first draft screened before draft_ctx takes the anchor: on
@@ -125,13 +106,6 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             }
             continue;
         }
-        // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
-        const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
-                              r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
-                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
-                              (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
-                              r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
-                              r.sampling->dyna_low == r.sampling->dyna_high;
         const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -217,7 +191,8 @@ std::string Session::info_words() const {
     if (m_.tp2()) {
         const char* peer = m_.kv_fmt() != KvFmt::Nvfp4 || m_.tp_link() != bk::TpLink::P2P || !m_.experts_off() ? ""
                            : m_.tensor_peer_prefill() ? " peer_prefill=on" : " peer_prefill=off";
-        return m_.tp_experts()->info_words(kv) + series + peer;
+        const char* sampler = !m_.can_compact() ? "" : m_.compact_sampling() ? " compact_sampling=on" : " compact_sampling=off";
+        return m_.tp_experts()->info_words(kv) + series + peer + sampler;
     }
     core::ExpertTier* t = m_.tier();
     const char* peer = t->peers().size() != 1 ? "" : m_.flags().peer_prefill ? " peer_prefill=on" : " peer_prefill=off";

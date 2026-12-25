@@ -383,7 +383,7 @@ private:
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                      bool exact_logits = false, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
-                  bool use_vhead = false);
+                  int use_vhead = 0);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     const SdsaCache& seg_cache_tp2(int rank, const Seg& sg, int state) const;
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,

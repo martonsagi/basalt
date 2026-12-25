@@ -557,7 +557,10 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
     }
     sampling_ = sp;
     if (compact) {
-        *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
+        // Only decode_window supplies this pointer. A lone request owns the scratch even on
+        // a multi-slot server. batch_draw passes no pointer and keeps the general sampler.
+        const bool solo = (m_.slots() == 1 && m_.batch_rows() == 0) || m_.compact_sampling();
+        *compact = solo && !history_len_ &&
                    bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }

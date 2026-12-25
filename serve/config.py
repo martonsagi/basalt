@@ -107,7 +107,7 @@ def engine_words(key: str, value) -> list[str]:
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     # A bare false would omit the flag and silently restore its default.
-    if name in ("shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "peer-prefill") and value not in flag_table.facts(ENGINE_FLAGS[name])["choices"]:
+    if name in ("shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "compact-sampling", "peer-prefill") and value not in flag_table.facts(ENGINE_FLAGS[name])["choices"]:
         raise ValueError(f'engine.{key}: expected "on" or "off"')
     if isinstance(value, bool):
         return [flag] if value else []

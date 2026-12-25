@@ -216,6 +216,14 @@ set the number of simultaneous requests. `--vision` loads the image encoder on d
 Use separate conversation directories to keep each preset's cache available. Switching between tensor and peer placement, KV formats or
 drafter layouts starts a fresh disk cache. Live expert promotion can change seeded replies even within one mode.
 
+On a P2P tensor pair with NVFP4 KV, `compact-sampling` defaults to `on`. When a request runs alone,
+each vocabulary shard can rescore candidates within seven logits of its best score using the same margin
+as the single-card sampler. This covers plain `min_p` at or above `exp(-7)` with `top_p` set to 1,
+no `top_k` limit and no penalties, masks or biases. Requests for logits keep the full projection.
+A lone request can also try the compact sampler on a multi-slot server. If its scratch space runs out
+or its candidate list is too long, the general sampler handles that draw. The sampling settings stay
+the same. Use `"compact-sampling": "off"` in Config and reload to restore the previous tensor path.
+
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
