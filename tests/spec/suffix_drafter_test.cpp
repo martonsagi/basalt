@@ -154,6 +154,31 @@ void unit_tests() {
         d.append(17);
         check(!d.propose_series(d.size(), 63, out, bytes, piece, true), "an unexpected field breaks the series");
     }
+    {   // The vocabulary admits either split of 1000. The pre-tokenizer chooses 1|000 or 100|0.
+        const std::string_view vocab[] = {"[", "]", ",", "\n", "0", "1", "2", "000", "001", "002",
+                                          "994", "995", "996", "997", "998", "999", "100"};
+        auto bytes = [&](int32_t id) { return id >= 0 && id < 17 ? vocab[id] : std::string_view{}; };
+        auto piece = [&](std::string_view s) {
+            for (int i = 0; i < 17; ++i) if (s == vocab[i]) return i;
+            return -1;
+        };
+        SuffixDrafter d;
+        for (int i = 10; i < 16; ++i) {
+            const int32_t row[] = {0, i, 1, 2, 3};
+            d.append(row, 5);
+        }
+        int32_t out[17] = {};
+        out[16] = -1;
+        const int32_t right[] = {0, 5, 7, 1, 2, 3, 0, 5, 8, 1, 2, 3, 0, 5, 9, 1};
+        const int32_t left[] = {0, 16, 4, 1, 2, 3, 0, 16, 5, 1, 2, 3, 0, 16, 6, 1};
+        check(d.propose_series(d.size(), 16, out, bytes, piece, true, true) == 16 && out[16] == -1 &&
+              !std::memcmp(out, right, sizeof right), "a decimal carry starts a short piece before the last triple");
+        check(d.propose_series(d.size(), 16, out, bytes, piece, true) == 16 && out[16] == -1 &&
+              !std::memcmp(out, left, sizeof left), "a left-grouped tokenizer keeps its original split");
+        out[8] = -1;
+        check(d.propose_series(d.size(), 8, out, bytes, piece, true, true) == 8 && out[8] == -1 &&
+              !std::memcmp(out, right, sizeof(int32_t) * 8), "a right-grouped proposal can stop inside a number");
+    }
     {   // Two counters cross 1000 in opposite directions, on different rows.
         std::vector<std::string> vocab;
         for (int i = 0; i < 1000; ++i) vocab.push_back(std::to_string(i));

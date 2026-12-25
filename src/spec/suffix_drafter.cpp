@@ -276,7 +276,8 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
 // integer steps. Stop at the first unknown piece, including a tokenizer boundary.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
-                                  const std::function<int32_t(std::string_view)>& piece, bool decimal_pieces) const {
+                                  const std::function<int32_t(std::string_view)>& piece, bool decimal_pieces,
+                                  bool right_digits) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
     constexpr int max_cycle = 4;
     int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
@@ -428,13 +429,13 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                 }
             }
             if (grouped && id < -1) {
-                // Expand from the left with ordinary vocabulary pieces. A field
-                // can now consume a different number of rows than its predecessor.
+                // Expand using the tokenizer's decimal boundaries. A field may now
+                // consume a different number of rows than its predecessor.
                 char digits[9];
                 const auto r = std::to_chars(digits, digits + sizeof digits, -2 - id);
                 std::string_view rest(digits, (size_t) (r.ptr - digits));
                 while (!rest.empty() && k < cap) {
-                    size_t take = rest.size();
+                    size_t take = right_digits ? 1 + (rest.size() - 1) % 3 : rest.size();
                     while (take && (id = piece(rest.substr(0, take))) < 0) --take;
                     if (!take || bytes(id) != rest.substr(0, take)) return k >= LONG_ORDER ? k : 0;
                     out[k++] = id;

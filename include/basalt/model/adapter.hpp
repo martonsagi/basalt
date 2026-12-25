@@ -737,6 +737,7 @@ public:
         bool ignore_merges = false;
         /// SentencePiece's BPE with byte fallback (program::Tokenizer::set_sentencepiece).
         bool sentencepiece = false;
+        bool right_digits = false;   ///< Decimal pieces in groups of three from the end of each run.
     };
     virtual PreTokenizer pretokenizer() const = 0;
     /// Every pre-tokenizer the model's packs may name (the pack's tokenizer.json says which); the first one is `pretokenizer()`.

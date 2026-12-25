@@ -440,17 +440,19 @@ public:
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                      const int32_t* drafts, int count, bool decimal_pieces = false) const {
+                      const int32_t* drafts, int count, bool decimal_pieces, bool greedy) const {
         const int k = index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
-                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); }, decimal_pieces);
+                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); }, decimal_pieces,
+                                           greedy && pre_.right_digits);
         if (k > 0 && count > 0 && out[0] != drafts[0]) return 0;
         // Only pay for a larger target shape when the proposal fills it.
         return k == rows - 1 ? k : std::min(k, basalt::spec::DraftPolicy::kMaxT - 1);
     }
     // Borrow the model's full width only when the entire prediction is valid at the current grammar state.
     int sampled_series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                              const int32_t* drafts, int count, basalt::program::grammar::Guard* guard, bool fields) const {
-        int n = series_window(index, generated, rows, out, drafts, count, true);
+                              const int32_t* drafts, int count, basalt::program::grammar::Guard* guard, bool fields,
+                              bool greedy) const {
+        int n = series_window(index, generated, rows, out, drafts, count, true, greedy);
         if (n != rows - 1) {
             if (!fields || o.reproducible || rows < basalt::spec::DraftPolicy::kMaxT) return 0;
             n = index.propose_fields(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
@@ -468,11 +470,12 @@ public:
                           size_t generated, int rows, int64_t pos, int64_t room, int32_t* out,
                           const basalt::kernels::SamplerParams& sampling) const {
         const int limit = session.window_limit(pos);
+        const bool greedy = sampling.greedy || sampling.temperature <= 0.0f;
         const int sampled = session.sampled_series_rows(sampling);
         if (sampled > basalt::spec::DraftPolicy::kMaxT) {
             const int next = basalt::spec::SuffixDrafter::series_rows(sampled, session.max_window(), rows,
                                                                      limit > 0 ? std::min<int64_t>(limit, room) : room);
-            return next > 1 && series_window(index, generated, next, out, nullptr, 0, true) == next - 1;
+            return next > 1 && series_window(index, generated, next, out, nullptr, 0, true, greedy) == next - 1;
         }
         if (limit > 0 && limit < rows) {
             if (!session.skip_draft_for_series(limit)) return false;
@@ -480,7 +483,7 @@ public:
         }
         if (room < rows) return false;
         const bool decimal_pieces = session.greedy_series_pieces(sampling) || sampled == rows;
-        return series_window(index, generated, rows, out, nullptr, 0, decimal_pieces) == rows - 1;
+        return series_window(index, generated, rows, out, nullptr, 0, decimal_pieces, greedy) == rows - 1;
     }
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence

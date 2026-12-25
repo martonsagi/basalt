@@ -85,8 +85,10 @@ public:
 
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
     /// decimal_pieces lets a counter span tokens containing several digits, including a partial final counter.
+    /// right_digits groups a complete decimal from the right in triples, like the text tokenizer.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
-                       const std::function<int32_t(std::string_view)>& piece, bool decimal_pieces = false) const;
+                       const std::function<int32_t(std::string_view)>& piece, bool decimal_pieces = false,
+                       bool right_digits = false) const;
 
     /// Reordered fields from the prompt, when three completed reply rows agree on one mapping.
     /// A control token has no bytes. The encoder uses only immutable tables and local scratch.

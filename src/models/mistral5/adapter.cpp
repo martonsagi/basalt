@@ -17,8 +17,9 @@ namespace {
 
 // The release's Tekken expression: the cased letter runs without contractions, the digits in groups of three from the
 // run's end (program/tokenizer/pretok_cased.hpp).
+constexpr program::tokenizer::CasedSplit kTekkenSplit{false, true};
 void pretok_mistral5(const char* text, size_t size, std::vector<size_t>& ends) {
-    program::tokenizer::pretok_cased(text, size, ends, {false, true});
+    program::tokenizer::pretok_cased(text, size, ends, kTekkenSplit);
 }
 
 class Adapter final : public model::ModelAdapter {
@@ -56,6 +57,7 @@ public:
         PreTokenizer p;
         p.name = "mistral5";
         p.split = pretok_mistral5;
+        p.right_digits = kTekkenSplit.right_digits;
         p.ignore_merges = true;
         return p;
     }

@@ -55,16 +55,17 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(), available,
         req_sp.greedy, ppl != nullptr || (gguard && gguard->on()), copied_);
     if (most < 2) return;
+    const bool greedy = req_sp.greedy || req_sp.temperature <= 0.0f;
     const int wide = ppl ? 0 : basalt::spec::SuffixDrafter::series_rows(
         rt_.session().sampled_series_rows(req_sp), max_window(), copied_, std::min<int64_t>(available, max_lookup_window()));
     int series = 0;
     if (wide >= neural && wide > 1)
         series = runtime_.sampled_series_window(*rt_.sfx, (size_t) produced_n, wide, sbuf_.data(), drafts_.data(),
                                                 n_draft_, gguard.get(), runtime_.req_imgs.empty() && req_logprobs < 0 &&
-                                                !script_guard.on && !req_bias_present);
+                                                !script_guard.on && !req_bias_present, greedy);
     if (!series && most > neural) {
         const bool pieces = !ppl && !(gguard && gguard->on()) && rt_.session().greedy_series_pieces(req_sp);
-        series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, pieces);
+        series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, pieces, greedy);
     }
     if (series > 0) {
         T = series + 1;
