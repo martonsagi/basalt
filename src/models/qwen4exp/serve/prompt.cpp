@@ -304,7 +304,8 @@ int Engine::init_prompt() {
             const char* env = std::getenv("BASALT_QWEN4_TP_HYBRID");
             return !(env && env[0] == '0' && env[1] == '\0');
         }();
-        const bool use_hybrid = hybrid_on && o.tensor_link.empty() && tp.link == basalt::kernels::TpLink::P2P;
+        // DFlash2 keeps both reductions on the verified link. Preserve the existing MTP path.
+        const bool use_hybrid = !df_on && hybrid_on && o.tensor_link.empty() && tp.link == basalt::kernels::TpLink::P2P;
         const basalt::kernels::TpLink dec_link = use_hybrid ? basalt::kernels::TpLink::Host : tp.link;
         if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, dec_link, err) ||
             !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err, false, true)) {
