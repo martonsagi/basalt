@@ -687,7 +687,7 @@ void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos,
     const dim3 grid((unsigned) ((live + kKeyPanel - 1) / kKeyPanel), (unsigned) (rows / 32));
     const bool cs = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, grid, dim3(256), 0,
-                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld);
+                   (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, 0);
     check("idx_panel_scores");
 }
 
@@ -783,10 +783,10 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         const dim3 cgrid((unsigned) chunks, (unsigned) rows);
         if (two_sweep_select_fits()) {
             bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
-                           chunk, chunks, cand, count);
+                           chunk, chunks, cand, count, -1);
         } else {
             bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
-                           chunks, cand, count);
+                           chunks, cand, count, -1);
         }
         if (chunks > kTopMergeFan) {
             const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
@@ -868,5 +868,7 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
     launch_sdsa_attend<true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, nullptr,
                              static_cast<bk::Q81Fm*>(out_q8), stream, row_kv);
 }
+
+#include "sdsa_kchunk.cuh"
 
 }  // namespace basalt::models::mistral5

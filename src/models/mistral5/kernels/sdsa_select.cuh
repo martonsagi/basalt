@@ -66,14 +66,14 @@ template <bool TWO>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                      const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, uint64_t* __restrict__ cand,
-                                                                     int* __restrict__ count) {
+                                                                     int* __restrict__ count, int k_slot = -1) {
     bk::pdl_wait();
-    const int c = blockIdx.x, r = blockIdx.y;
+    const int c = k_slot >= 0 ? k_slot : (int) blockIdx.x, r = (int) blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
     if (n <= top_k || c0 >= n) return;
     const int64_t m = min((int64_t) chunk, n - c0);
     const uint32_t take = (uint32_t) min((int64_t) top_k, m);
-    const float* s = scores + (size_t) r * ld + c0;
+    const float* s = scores + (size_t) r * ld + (k_slot >= 0 ? 0 : c0);
     if (threadIdx.x == 0) count[(size_t) r * chunks + c] = (int) take;
     if (m <= (int64_t) take) {
         uint64_t* o = cand + ((size_t) r * chunks + c) * top_k;
@@ -84,8 +84,8 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float
     }
     __shared__ TopRadixShared sm;
     auto emit = [&](int rank, int64_t i, uint32_t k) {
-        const size_t base = ((size_t) blockIdx.y * chunks + blockIdx.x) * top_k;
-        const uint32_t off = (uint32_t) ((int64_t) blockIdx.x * chunk);
+        const size_t base = ((size_t) r * chunks + c) * top_k;
+        const uint32_t off = (uint32_t) c0;
         cand[base + rank] = ((uint64_t) k << 32) | (off + (uint32_t) i);
     };
     if constexpr (TWO) {
@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32
 // to kTopMergeFan consecutive chunks' candidates, then one block per row takes the top_k of those lists. A candidate list
 // is in ascending position order and a tie goes to the lower candidate, so both levels keep the lower position: the
 // selection is the one a single merge makes.
-constexpr int kTopMergeFan = 8;
+constexpr int kTopMergeFan = kIdxTopkMergeFan;
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                     int chunks, int groups,

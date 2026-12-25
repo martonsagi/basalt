@@ -51,14 +51,14 @@ __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* _
 template <bool kStream>
 __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
-    const uint32_t* __restrict__ panel, float* __restrict__ scores, int64_t ld) {
+    const uint32_t* __restrict__ panel, float* __restrict__ scores, int64_t ld, int base) {
     bk::pdl_wait();
     const int r0 = (int) blockIdx.y * 32;
     const int k0 = (int) blockIdx.x * kKeyPanel;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     // Max live key across all 32 rows (handles both monotonic and non-monotonic pos arrays).
     const int last = __reduce_max_sync(0xffffffffu, pos[r0 + lane]) + 1;
-    if (k0 >= last || last <= top_k) return;
+    if (base + k0 >= last || last <= top_k) return;
     const int g = lane >> 2, t = lane & 3;
     const uint32_t* keys = panel + (size_t) blockIdx.x * kPanelWords;
     __shared__ __align__(16) uint32_t key[4096];
@@ -88,7 +88,7 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     // Fold 0+1 and 2+3 in registers with explicit non-fused rounding (__fmul_rn / __fadd_rn).
     const int h = (g & 1) * 2;
     const int r = r0 + warp * 4 + (g >> 1);
-    const int n = pos[r] + 1;
+    const int n = pos[r] + 1 - base;
     const float w0 = qw[(size_t) r * 4 + h], w1 = qw[(size_t) r * 4 + h + 1];
     const bool pair_ok = ((reinterpret_cast<uintptr_t>(scores) | (uintptr_t) ((size_t) ld * 4)) & 7u) == 0;
 #pragma unroll
@@ -106,7 +106,7 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
             const float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
             v[e] = __fmul_rn(__fadd_rn(h ? next : first, other), scale[kk + e]);
         }
-        if (n > top_k && k0 + kk < n) {
+        if (base + n > top_k && k0 + kk < n) {
             float* dest = scores + (size_t) r * (size_t) ld + (k0 + kk);
             if (pair_ok && k0 + kk + 1 < n) {
                 if constexpr (kStream) __stcs(reinterpret_cast<float2*>(dest), make_float2(v[0], v[1]));
