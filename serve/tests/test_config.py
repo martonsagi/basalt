@@ -948,6 +948,14 @@ class Startup(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     engine_words(key, bad)
 
+    def test_drafter_requires_an_explicit_choice(self):
+        from serve.config import engine_words
+        for mode in ("mtp", "dflash2", "dmtp"):
+            self.assertEqual(engine_words("drafter", mode), ["--drafter", mode])
+        for bad in (False, True, 0, "bad", ["mtp"]):
+            with self.assertRaisesRegex(ValueError, "drafter"):
+                engine_words("drafter", bad)
+
     def test_peer_reserve_mib_list_and_scalar(self):
         from serve.config import engine_words
         self.assertEqual(engine_words("peer-reserve-mib", 450), ["--peer-reserve-mib", "450"])

@@ -62,6 +62,16 @@ class Text(unittest.TestCase):
                 self.assertEqual(raw["models"][0][key], value)
                 self.assertNotIn(key, raw["engine"])
 
+    def test_preview_and_restore_drafter(self):
+        for mode in ("dflash2", "mtp"):
+            prior = self.read()["revision"]
+            preview = self.tab.preview("a", {"drafter": mode}, False, True)
+            self.assertEqual(self.read()["revision"], prior)
+            self.tab.save(preview["text"], prior, True)
+            raw = json.loads(bare(self.path.read_text()))
+            self.assertEqual(raw["models"][0]["drafter"], mode)
+            self.assertNotIn("drafter", raw["engine"])
+
     def test_problems_by_line(self):
         self.assertEqual(self.problems("8080", "8081"), [])
         self.assertEqual(self.problems('"port"', '"prot"'), [(3, "prot: not a setting; did you mean port?")])
