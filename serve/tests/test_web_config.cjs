@@ -5,6 +5,13 @@ const { cfgModeChange, CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField,
 const preset = (modes, value = "loaded", model = "Glimmer TP2") => ({
   engine: { model, ...modes }, models: [{ id: model, status: { value } }]
 });
+for (const [drafter, next] of [["mtp", "dflash2"], ["dflash2", "mtp"]]) {
+  const state = preset({ drafter }, "loaded", "Qwen TP2");
+  assert.deepEqual(cfgModeChange(state, "drafter"), { target: "Qwen TP2", changes: { drafter: next } });
+  assert.equal(cfgModeChange(preset({ drafter }, "unloaded"), "drafter"), null);
+}
+for (const drafter of [undefined, "dmtp", "on", "off", "<script>"])
+  assert.equal(cfgModeChange(preset({ drafter }), "drafter"), null);
 assert.equal(cfgModeChange(preset({ arbitrary: "on" }), "arbitrary"), null);
 for (const key of ["shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "compact-sampling", "peer-prefill"]) {
   const modes = { [key.replace("-", "_")]: "on" };

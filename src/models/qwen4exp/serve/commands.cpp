@@ -281,7 +281,16 @@ std::string Engine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
-    return line + kv_room_info;
+    std::string words = line + kv_room_info;
+    // Offer a reversible preset edit only when both drafters are in this tensor pack.
+    if (tp.active && !no_spec && o.spec == 8 && (df_on || mtp_on)) {
+        basalt::core::ModelSources sources;
+        basalt::core::model_sources(model_file, sources);
+        if (!sources.dflash2.empty() && !sources.mtp_dense.empty() &&
+            !sources.mtp_dense_index.empty() && !sources.mtp_experts.empty())
+            words += df_on ? " drafter=dflash2" : " drafter=mtp";
+    }
+    return words;
 }
 
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made

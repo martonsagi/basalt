@@ -111,13 +111,14 @@ function cfgKeyAt(text, caret) {
 }
 // Only offer the switch when a loaded engine reports that it supports this mode.
 // The config editor also accepts reserved block names and positional targets. Never send those as aliases.
-const CFG_MODES = ["shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "compact-sampling", "peer-prefill"];
+const CFG_MODES = ["shared-draws", "series-draft", "paired-trees", "prompt-checkpoints", "compact-sampling", "peer-prefill", "drafter"];
 function cfgModeChange(state, key) {
   if (!CFG_MODES.includes(key)) return null;
   const model = state?.engine?.model, mode = state?.engine?.[key.replace("-", "_")];
-  if (!model || !["on", "off"].includes(mode) || /^(engine|server|new|models\[\d+\])$/.test(model.trim())) return null;
+  const choices = key === "drafter" ? ["mtp", "dflash2"] : ["on", "off"];
+  if (!model || !choices.includes(mode) || /^(engine|server|new|models\[\d+\])$/.test(model.trim())) return null;
   if (!state.models?.some(m => m.id === model && m.status.value === "loaded")) return null;
-  return { target: model, changes: { [key]: mode === "on" ? "off" : "on" } };
+  return { target: model, changes: { [key]: mode === choices[0] ? choices[1] : choices[0] } };
 }
 if (typeof module !== "undefined") module.exports = { cfgModeChange, CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt };
 

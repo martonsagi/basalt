@@ -676,6 +676,13 @@ class UsageAndStatus(unittest.TestCase):
                     with mock.patch.object(self.svc, "loaded", return_value=False):
                         self.assertNotIn(key, self.svc.v1_status())
 
+    def test_drafter_choice_requires_a_loaded_engine(self):
+        for mode in ("mtp", "dflash2"):
+            with mock.patch.object(self.engine, "info", {"drafter": mode}, create=True):
+                self.assertEqual(self.svc.v1_status()["drafter"], mode)
+                with mock.patch.object(self.svc, "loaded", return_value=False):
+                    self.assertNotIn("drafter", self.svc.v1_status())
+
     def test_v1_status_needs_no_history(self):
         from serve.util.telemetry import Telemetry
         tel = Telemetry.__new__(Telemetry)

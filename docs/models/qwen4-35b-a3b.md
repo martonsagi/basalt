@@ -195,6 +195,10 @@ bytes and page tables.
 On one GPU with every target expert resident, eligible slots share a draft pass so its layer weights are read once for
 several slot rows. Other placements continue drafting slot by slot.
 
+In tensor mode with the standard eight-row window and both drafters in the pack, the web config editor
+shows the active `drafter`. Click it to preview switching between `mtp` and `dflash2` for the loaded preset.
+Review the change, save and restart the server to apply it. Switch back the same way.
+
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes
 the MTP instead):
