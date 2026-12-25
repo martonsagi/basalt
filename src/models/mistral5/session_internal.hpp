@@ -188,12 +188,28 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
+    bool series_enabled() const {
+        return m_.flags().series_draft && series_supported(m_.kv_fmt(), m_.drafts(), m_.flags());
+    }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        return (m_.slots() == 1 && m_.drafts() == kMaxDrafts) || series_enabled() ? w_.R : max_window();
+    }
+    bool greedy_series_pieces(const kernels::SamplerParams& sp) const override {
+        return (sp.greedy || sp.temperature <= 0.f) && series_enabled();
+    }
+    // Try the same complete, grammar-checked proposal for greedy and sampled records.
+    int sampled_series_rows(const kernels::SamplerParams&) const override {
+        return series_enabled() ? w_.R : 0;
+    }
+    bool skip_draft_for_series(int rows) const override {
+        return rows == w_.R && series_enabled();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
-        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+        if (max_lookup_window() <= max_window()) return 0;
+        if (pos > m_.context() - w_.R) return max_window();
+        const int64_t end = pos + w_.R;
+        return pk_.growth(end) || (m_.tp2() && r1_.pk.growth(end)) ? max_window() : 0;
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }

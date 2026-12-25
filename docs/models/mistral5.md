@@ -220,11 +220,13 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 ## Flags
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
-- `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
-  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+- `--spec N` sets the MTP window. The default 4 means an anchor and three drafts. Values below 2 skip the drafter.
+  A single slot on one card or a tensor pair can verify longer greedy lookups when the KV pages are already mapped.
+- `--series-draft on` is the default with NVFP4 KV and three drafts on a peer or tensor pair. A request running
+  alone can verify up to 31 proposed tokens from repeated records, copied fields or numbered sequences. The
+  grammar checks a constrained proposal before verification. Only tokens accepted by the target are emitted.
+  This reserves a larger verification buffer on multi-slot servers and can change sampled replies at the same seed.
+  Choose `off` in Config and restart the model to restore ordinary lookup and the original buffer size.
 - `--kv fp8|int8|nvfp4` selects the target attention cache format. The default is FP8.
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

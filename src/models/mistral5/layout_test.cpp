@@ -57,5 +57,31 @@ int main() {
             }
         }
     }
+    using Mode = basalt::program::GpuMode;
+    for (Mode mode : {Mode::One, Mode::Peer, Mode::Tensor}) {
+        for (int slots : {1, 2, 4, 8}) {
+            basalt::model::LoadRequest req;
+            req.sessions = slots;
+            req.gpus.mode = mode;
+            req.gpus.cards.resize(mode == Mode::One ? 1 : 2);
+            for (KvFmt kv : {KvFmt::Int8, KvFmt::Fp8, KvFmt::Nvfp4}) {
+                for (int drafts = 0; drafts <= kMaxDrafts; ++drafts) {
+                    const bool solo = slots == 1 && mode != Mode::Peer && drafts == kMaxDrafts;
+                    const bool eligible = mode != Mode::One && kv == KvFmt::Nvfp4 && drafts == kMaxDrafts;
+                    CHECK(series_supported(kv, drafts, req) == eligible);
+                    for (bool on : {false, true}) {
+                        req.series_draft = on;
+                        const auto z = size_start(g, kv, drafts > 0, drafts, kDefaultContext, req);
+                        CHECK(z.verify_rows == ((solo || (on && eligible)) ? kSoloRows : kRows));
+                        CHECK(slots == 1 ? z.batch_rows == 0 : z.batch_rows >= z.verify_rows);
+                    }
+                }
+            }
+        }
+    }
+    basalt::model::LoadRequest many;
+    many.gpus.cards.resize(3);
+    many.gpus.mode = Mode::Peer;
+    CHECK(!series_supported(KvFmt::Nvfp4, kMaxDrafts, many));
     return 0;
 }

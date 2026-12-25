@@ -157,7 +157,7 @@ public:
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
     int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
-    /// The rows of a session's verification window (kSoloRows for a single slot drafting kMaxDrafts, else kRows).
+    /// The verification buffer includes any longer lookup a session can use while its slot is alone.
     int verify_rows() const { return verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
@@ -345,6 +345,13 @@ struct Sizing {
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
+/// The two-card path can lend its verification buffer to a lone sequence. The regular MTP window
+/// and the per-slot share of a busy batch stay the same size.
+inline bool series_supported(KvFmt kv, int drafts, const model::LoadRequest& req) {
+    return kv == KvFmt::Nvfp4 && drafts == kMaxDrafts && req.gpus.cards.size() == 2 &&
+           (req.gpus.mode == program::GpuMode::Peer || req.gpus.mode == program::GpuMode::Tensor);
+}
+
 /// The pool on each tensor rank and the bytes outside it. Both ranks hold complete MQA rows and half the GDP state.
 struct TensorSizing {
     uint64_t pool = 0, workspace[2] = {}, lendable = 0;
