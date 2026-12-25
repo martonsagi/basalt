@@ -122,18 +122,6 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
-// A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
-// attention layer's key/value row and indexer key, then the MTP block's.
-std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
-    std::vector<uint64_t> per;
-    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) {
-        const KvFmt mtp_kv = kv == KvFmt::Nvfp4 ? KvFmt::Nvfp4 : KvFmt::Bf16;
-        per.insert(per.end(), {(uint64_t) kv_row_bytes(mtp_kv), (uint64_t) kIdxRowBytes});
-    }
-    return per;
-}
-
 // A session's own state, one fixed region of its KV pool (core::PooledKv::add_fixed), backed with its first position: the
 // DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
 struct Own {
@@ -220,9 +208,21 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
     return ok;
 }
 
-uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+// A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
+// attention layer's key/value row and indexer key, then the MTP block's.
+std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp, bool tensor) {
+    std::vector<uint64_t> per;
+    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
+    if (mtp) {
+        const KvFmt mtp_kv = draft_format(kv, tensor);
+        per.insert(per.end(), {(uint64_t) kv_row_bytes(mtp_kv), (uint64_t) kIdxRowBytes});
+    }
+    return per;
+}
+
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp, bool tensor) {
     uint64_t sum = 0;
-    for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
+    for (const uint64_t b : cell_sizes(g, kv, mtp, tensor)) sum += (b + 15) / 16 * 16;
     return sum;
 }
 
@@ -426,7 +426,7 @@ bool Session::init(std::string& err) {
     for (size_t i = 0; i < caches_.size(); ++i)
         caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
     if (mtp) {
-        const KvFmt mtp_kv = m_.kv_fmt() == KvFmt::Nvfp4 ? KvFmt::Nvfp4 : KvFmt::Bf16;
+        const KvFmt mtp_kv = draft_format(m_.kv_fmt());
         mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], mtp_kv, cs_};
     }
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)

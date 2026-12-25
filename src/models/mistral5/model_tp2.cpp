@@ -35,8 +35,6 @@ namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
-// Both GPUs' CUDA contexts are already active before gpu_mem_info, and late modules/graphs fit comfortably inside reserve_mib_.
-constexpr uint64_t kModuleRoom = 0;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
@@ -500,6 +498,23 @@ bool Mistral5Model::upload_ksplit_tp2(std::string& err) {
     return true;
 }
 
+TensorSizing size_tensor(const Geometry& local, const Sizing& sz, KvFmt kv, bool mtp, bool vhead, int64_t context,
+                         const model::LoadRequest& req) {
+    TensorSizing t;
+    // The slot count scales fixed state and allocation slack, not the context shared by the slots.
+    t.pool = sz.cells + tp_slot_bytes(local, mtp, sz.verify_rows) * (uint64_t) sz.slots;
+    const uint64_t v = local.n_vocab, rows = (uint64_t) sz.slots * sz.verify_rows;
+    const uint64_t striped = bk::tp_head_striped(v) ? (rows + sz.batch_rows) * (v / 2) * 4 : 0;
+    const uint64_t head = vhead ? (uint64_t) bk::mx_vhead_scratch_bytes() * sz.slots : 0;
+    // Rank 0 gathers the entire head. Both ranks also keep their striped half outside the VMM pool.
+    t.workspace[0] = head + rows * v * 4 + striped + batch_bytes(local, sz.batch_rows, sz.verify_rows, context, true, true, false);
+    t.workspace[1] = head + rows * (v / 2) * 4 + batch_bytes(local, sz.batch_rows, sz.verify_rows, context, false, true, false);
+    if (context > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+        !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        t.lendable = cell_bytes(local, kv, mtp, true) * (uint64_t) (context - kDefaultContext);
+    return t;
+}
+
 model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadPlan& reads, int file) {
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     std::string err;
@@ -687,9 +702,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             return fail("tensor-mode sharded draft head 2-bit screen out of VRAM");
     }
 
-    // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
-    batch_rows_ = 0;
+    batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
@@ -741,23 +755,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
-    // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
-    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
-    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_) * (uint64_t) slots_;
-    kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
-    const uint64_t logits_r1 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
-    const uint64_t batch_r0_extra = (batch_rows_ > 0 && bk::tp_head_striped(V)) ? (uint64_t) batch_rows_ * (uint64_t) (V / 2) * 4 : 0;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false) + batch_r0_extra;
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
-    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() * (uint64_t) slots_ : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
-
+    const TensorSizing ts = size_tensor(local_geo_, sz, kv_, mtp_, vproxy_[0] && vproxy_[1], want, req);
+    for (auto& rank : kv_pool_) rank.pool.set_budget(ts.pool);
+    const uint64_t need0 = ts.pool + ts.workspace[0], need1 = ts.pool + ts.workspace[1];
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
                 core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need0 >> 20) +
@@ -800,12 +800,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
-    uint64_t lendable = 0;
-    if (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
-        !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
-        lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
-    ecfg.need_r0 = need0 - lendable;
-    ecfg.need_r1 = need1 - lendable;
+    ecfg.need_r0 = need0 - ts.lendable;
+    ecfg.need_r1 = need1 - ts.lendable;
     ecfg.layer_weights = tp_layer_slot_weights(ecfg.n_layers);
     if (g.mtp_layers > 0 && ecfg.n_layers == g.n_moe) {
         ecfg.profile_layers = g.n_moe + 1;
@@ -822,7 +818,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                       (double) tp_experts_->gpu_bytes(0) / (double) kGiB, (double) tp_experts_->gpu_bytes(1) / (double) kGiB,
                       (long long) tp_experts_->gpu_slots(0), (long long) tp_experts_->gpu_slots(1),
                       (double) tp_experts_->ram_bytes() / (double) kGiB, (double) V * E * 2 / (double) kGiB,
-                      (long long) ctx_, kv_ == KvFmt::Fp8 ? "fp8" : "int8",
+                      (long long) ctx_, kv_ == KvFmt::Nvfp4 ? "nvfp4" : kv_ == KvFmt::Fp8 ? "fp8" : "int8",
                       mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }

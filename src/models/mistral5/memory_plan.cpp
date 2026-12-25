@@ -100,16 +100,12 @@ struct TensorDense {
     }
 };
 
-// The link's inboxes on each card over P2P (the decode pair's 2 MiB and rank 0's head top-k inbox, the latent pair's,
-// the drafter's): host memory over the host link, so this is the larger of the two.
-constexpr uint64_t kTensorLinkBytes = 4ull << 20;
-
 void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const Geometry& g = pk.geo;
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
-    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    const KvFmt kv = cache_format(ask.kv);
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const int64_t E = g.n_embd, V = g.n_vocab;
     p.kv = ask.kv;
@@ -121,10 +117,11 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.experts_total = (int64_t) layers * g.n_expert;
     for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
     p.host.available = ask.host_available;
-    if (req.sessions > 1) {
-        p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
-    } else if (req.vision) {
-        p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    if (req.sessions > basalt::kernels::kWindowSegsMax) {
+        p.why = "mistral5: --max-running " + std::to_string(req.sessions) + " exceeds maximum " +
+                std::to_string(basalt::kernels::kWindowSegsMax);
+    } else if (req.vision && !g.vision) {
+        p.why = "mistral5: --vision: the pack has no image encoder";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -197,12 +194,9 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
 
-    // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
-    const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
-    const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr);
-    const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) (V + V / 2) * 4, (uint64_t) vr * (uint64_t) (V / 2) * 4};
-    const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false), batch_bytes(lg, 0, vr, want, false, true, false)};
-    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
+    const TensorSizing ts = size_tensor(lg, sz, kv, mtp, vhead, want, req);
+    // Upper bounds for the P2P inboxes allocated before the loader queries each card's free memory.
+    const uint64_t link = (sz.slots > 1 ? 14ull : 4ull) << 20;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
@@ -213,12 +207,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
-    const uint64_t lendable =
-        (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
-         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
-            ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
-            : 0;
-    const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);
+    const int rows = sz.batch_rows ? sz.batch_rows : vr;
+    const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, rows * g.n_used);
     int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
     for (int r = 0; r < 2; ++r) {
         model::CardMemory c;
@@ -228,16 +218,16 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
-        c.kv = cells - lendable + slot_fixed;
-        c.kv_full = cells + slot_fixed;
-        c.kv_per_token = cell_bytes(lg, kv, mtp);
-        c.workspace = logits[r] + scratch[r] + vhead_scr;
-        c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
-        const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
+        c.kv = ts.pool - ts.lendable;
+        c.kv_full = ts.pool;
+        c.kv_per_token = cell_bytes(lg, kv, mtp, true);
+        c.workspace = ts.workspace[r];
+        c.runtime = kContextBytes + link + (side - floor);
+        const uint64_t at_open = c.free > c.weights + kContextBytes + link ? c.free - c.weights - kContextBytes - link : 0;
         const uint64_t need_full = c.kv_full + c.workspace;
         const uint64_t need_start = c.kv + c.workspace;
         if (!p.why.empty()) {
-        } else if (c.weights + kContextBytes + kTensorLinkBytes > c.free) {
+        } else if (c.weights + kContextBytes + link > c.free) {
             p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on GPU " +
                     std::to_string(c.device) + ", " + std::to_string(c.free >> 20) + " MiB are free";
         } else if (need_full + floor > at_open) {
@@ -250,6 +240,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
+    if (req.vision && g.vision) p.host.pinned += ImageEncoder::staged_bytes(g);
     platform::HostMemory hm;
     const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
     const bool store_mtp = layers == g.n_moe + 1;
@@ -308,8 +299,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: " + read.err;
         return;
     }
-    if (ask.kv != "fp8" && ask.kv != "int8") {
-        p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8 or int8)";
+    if (ask.kv != "fp8" && ask.kv != "int8" && ask.kv != "nvfp4") {
+        p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8, int8 or nvfp4)";
         return;
     }
     if (tensor) {
@@ -322,7 +313,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
     std::vector<ExpertLayer> experts = read.pack.experts;
     if (!mtp) experts.resize((size_t) g.n_moe);
-    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    const KvFmt kv = cache_format(ask.kv);
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     p.kv = ask.kv;
     p.context = want;
@@ -410,7 +401,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if (sz.need + c.reserve > free_b) {
         p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
-                " MiB available; lower --max-context or use --kv int8";
+                " MiB available. Try a smaller --max-context";
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages

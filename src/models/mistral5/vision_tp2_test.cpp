@@ -31,7 +31,7 @@ struct FakeTp2Session {
     bool encode_image(uint64_t room, bool encode_ok) {
         return tp_vision_encode_with_borrow(
                    true, free0, floor0, room,
-                   [&] { ++lend_calls; },
+                   [&] { ++lend_calls; return true; },
                    [&] { return encode_ok; },
                    [&] { ++reclaim_calls; return true; }) == 0;
     }
@@ -120,6 +120,20 @@ int main() {
         CHECK(s.prefill_text(16));
     }
 
+    // A partial loan must be reclaimed. Never encode with an incomplete allocation.
+    {
+        int encodes = 0, reclaims = 0;
+        for (const bool recover : {true, false}) {
+            const int rc = tp_vision_encode_with_borrow(
+                false, 0, 0, 1, [] { return false; }, [&] { ++encodes; return true; },
+                [&] { ++reclaims; return recover; });
+            CHECK(rc == (recover ? 1 : 2));
+        }
+        CHECK(encodes == 0 && reclaims == 2);
+    }
+    CHECK(tp_vision_check_admit(INT64_MAX, 1, INT64_MAX, 0, 1, 1).status == TpVisionStatus::RefusedContext);
+    CHECK(tp_vision_check_admit(-1, 1, 1024, 0, 1, 1).status == TpVisionStatus::RefusedContext);
+    CHECK(tp_vision_should_borrow(true, UINT64_MAX, UINT64_MAX, 1));
     if (g_fail) {
         std::printf("mistral5_vision_tp2_test: %d failed\n", g_fail);
         return 1;

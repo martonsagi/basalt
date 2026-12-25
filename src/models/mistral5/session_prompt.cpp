@@ -242,11 +242,18 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         if (st != cudaSuccess) (void) cudaGetLastError();
         grid = {};
         std::string rerr;
+        if (tp_vision_should_borrow(st == cudaSuccess, free_b, floor_b, room)) {
+            bool ok0 = false, ok1 = false;
+            m_.tp_worker().run_pair([&] { ok0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
+                                    [&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+            if (!ok0 || !ok1) return {model::Status::Error, "mistral5: tensor streams failed before image encoding"};
+        }
         const int rc = tp_vision_encode_with_borrow(
             st == cudaSuccess, free_b, floor_b, room,
             [&] {
-                cudaStreamSynchronize(stream_);
-                ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true);
+                if (ex->lend(room, 0, m_.tp_worker(), /*allow_mtp=*/true)) return true;
+                err = "no room on the main card for the image encoder (" + std::to_string(room >> 20) + " MiB)";
+                return false;
             },
             [&] { return enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err); },
             [&] { return ex->reclaim(m_.tp_worker(), rerr, true); });
@@ -297,9 +304,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
                                           const model::PrefillCallbacks&) {
     if (m_.tp2()) {
         if (stale_ && pos > 0) return stale();
-        const int64_t need = pos + n_rows;
+        const bool valid = pos >= 0 && pos <= m_.context() && n_rows >= 1 && n_rows <= m_.context() - pos;
+        const int64_t need = valid ? pos + n_rows : 0;
         int fit0 = -1, fit1 = -1;
-        if (n_rows >= 1 && need <= m_.context() && need > backed_) {
+        if (need > backed_) {
             for (int r = 0; r < 2; ++r) {
                 core::SharedKvPool& pool = m_.kv_pool(r);
                 const std::lock_guard<std::mutex> lk(pool.mu);

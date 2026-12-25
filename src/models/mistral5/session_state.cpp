@@ -297,6 +297,14 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
     return {{m_.device(), held}};
 }
 
+// FP8 and INT8 occupy equal space. A matching cell stride alone cannot identify the saved KV representation.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = m_.tp2() ? "tensor" : "unsharded";
+    out += m_.kv_fmt() == KvFmt::Nvfp4 ? " nvfp4" : m_.kv_fmt() == KvFmt::Int8 ? " int8" : " fp8";
+    out += m_.mtp() ? " mtp" : " plain";
+    return true;
+}
+
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
 // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
 // kept rows.

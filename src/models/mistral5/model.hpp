@@ -312,8 +312,17 @@ std::string& draft_vocab_file();
 std::string& tensor_link_mode();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
+/// Target and draft cache layout shared by the planner, the main card and both tensor ranks.
+inline KvFmt cache_format(const std::string& name) {
+    return name == "nvfp4" ? KvFmt::Nvfp4 : name == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+}
+// MTP uses BF16 on a tensor pair, including with an NVFP4 target. Budget the format the drafter actually uses.
+constexpr KvFmt draft_format(KvFmt kv, bool tensor = false) {
+    return kv == KvFmt::Nvfp4 && !tensor ? KvFmt::Nvfp4 : KvFmt::Bf16;
+}
+std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp, bool tensor = false);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
-uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp, bool tensor = false);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
@@ -336,6 +345,12 @@ struct Sizing {
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
+/// The pool on each tensor rank and the bytes outside it. Both ranks hold complete MQA rows and half the GDP state.
+struct TensorSizing {
+    uint64_t pool = 0, workspace[2] = {}, lendable = 0;
+};
+TensorSizing size_tensor(const Geometry& local, const Sizing& sz, KvFmt kv, bool mtp, bool vhead, int64_t context,
+                         const model::LoadRequest& req);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.

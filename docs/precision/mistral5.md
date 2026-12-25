@@ -16,7 +16,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | Each position has a 132-byte indexer row and a separate attention row. The attention row uses 528 bytes with the default FP8 or INT8, or 288 bytes with `--kv nvfp4`. |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
@@ -83,6 +83,14 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+### Cache format
+
+With `--kv nvfp4`, the attention cache rotates keys and values with a Hadamard transform, then stores
+E2M1 codes with an E4M3 scale per 16 values. Each key and value uses 128 bytes of codes and 16 bytes of scales. The indexer format stays the same. The pool aligns rows to 16 bytes.
+The MTP block has its own cache. On one card and in peer mode, an NVFP4 target uses NVFP4 for that
+block too. On a tensor pair each card keeps the drafter's own attention row in BF16. The memory plan
+accounts for both formats. The shipped weight pack stays MXFP4 in every mode.
 
 ## Tensor mode
 

@@ -29,13 +29,6 @@ namespace bk = basalt::kernels;
 
 namespace {
 
-std::vector<uint64_t> tp_cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
-    std::vector<uint64_t> per;
-    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
-    return per;
-}
-
 struct TpOwn {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *tap = nullptr, *h_last = nullptr;
@@ -113,7 +106,7 @@ bool Session::init_tp2(std::string& err) {
     r1_.stream = m_.stream(1), r1_.side = m_.side(1), r1_.fork_ev = m_.fork_ev(1), r1_.join_ev = m_.join_ev(1);
     w_ = m_.batch(0).solo, r1_.w = m_.batch(1).solo;
     const bool mtp = m_.mtp(0) != nullptr;
-    const auto sizes = tp_cell_sizes(g_, m_.kv_fmt(), mtp);
+    const auto sizes = cell_sizes(g_, m_.kv_fmt(), mtp, true);
     const int R = w_.R;   // the verification window's rows (both cards' scratch have as many)
     const uint64_t fixed_b = tp_fixed_bytes(g_, mtp, R);
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
@@ -131,7 +124,7 @@ bool Session::init_tp2(std::string& err) {
         cells = (uint8_t*) *std::min_element(at.begin(), at.end());
         caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
         for (size_t i = 0; i < caches.size(); ++i) caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
-        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
+        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], draft_format(m_.kv_fmt(), true), cs};
         uint8_t* fixed = (uint8_t*) pk.add_fixed(fixed_b, er);
         if (!fixed) return false;
         TpBump b{fixed, 0};
@@ -971,8 +964,8 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     head_exact_ = (head == 0 || !use_vhead);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
     win_pos_ = pos0, win_rows_ = rows, win_row0_ = 0;
-    win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
-    if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
+    if (tokens) win_tok_.assign(tokens, tokens + rows);
+    else win_tok_.assign((size_t) rows, g_.img_token);
     return !ex->failed(err);
 }
 

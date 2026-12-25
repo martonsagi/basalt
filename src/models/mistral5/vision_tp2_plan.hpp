@@ -18,18 +18,18 @@ struct TpVisionCheck {
 
 /// Whether GPU 0 must borrow expert-tier slots before encoding an image of `room` bytes.
 inline bool tp_vision_should_borrow(bool mem_ok, uint64_t free0, uint64_t floor0, uint64_t room) noexcept {
-    return !mem_ok || free0 < floor0 + room;
+    return !mem_ok || free0 < floor0 || free0 - floor0 < room;
 }
 
 /// Runs a TP=2 dynamic vision encode on GPU 0, borrowing expert-tier slots when GPU 0 free VRAM is below
 /// `floor0 + room` and always reclaiming borrowed slots even if `encode()` fails.
-/// Returns 0 on success, 1 if `encode()` failed (after reclaim), or 2 if `reclaim()` failed.
+/// Reclaim even on a failed loan, which can have shrunk one card. Return 2 for a reclaim failure, 1 for
+/// a failed loan or encode, and 0 on success.
 template <typename LendFn, typename EncodeFn, typename ReclaimFn>
 inline int tp_vision_encode_with_borrow(bool mem_ok, uint64_t free0, uint64_t floor0, uint64_t room,
                                         LendFn&& lend, EncodeFn&& encode, ReclaimFn&& reclaim) {
     const bool borrow = tp_vision_should_borrow(mem_ok, free0, floor0, room);
-    if (borrow) lend();
-    const bool encoded = encode();
+    const bool encoded = (!borrow || lend()) && encode();
     if (borrow && !reclaim()) return 2;
     return encoded ? 0 : 1;
 }
@@ -40,7 +40,7 @@ inline int tp_vision_encode_with_borrow(bool mem_ok, uint64_t free0, uint64_t fl
 inline TpVisionCheck tp_vision_check_admit(int64_t pos, int n_rows, int64_t context_limit, int64_t backed_limit,
                                            int fit0, int fit1) {
     if (n_rows < 1) return {TpVisionStatus::Error, backed_limit, "mistral5: a picture of no rows"};
-    if (pos + n_rows > context_limit)
+    if (pos < 0 || pos > context_limit || n_rows > context_limit - pos)
         return {TpVisionStatus::RefusedContext, context_limit, "mistral5: the prompt runs past the context"};
     if (kv_pair_fits_after(fit0, fit1) == 0) {
         const char* who = (fit0 == 0 && fit1 == 0) ? "both ranks" : (fit1 == 0 ? "rank 1" : "rank 0");

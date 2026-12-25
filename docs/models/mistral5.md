@@ -116,13 +116,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
   question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
   prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
-- **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card
-  or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
-  needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
-  full amount.
+- **Context memory** includes a KV row and an indexer row for each sparse attention layer at each position. The
+  DeltaProduct state has a fixed size per slot. With `--kv nvfp4` the target uses NVFP4 on both cards.
+  MTP keeps its own KV rows in BF16 in tensor mode and uses NVFP4 with an NVFP4 target in peer mode
+  and on one card. Run `--gpu-plan` with the intended `--spec`, `--max-context` and `--max-running`
+  to include the per-slot state, the shared context and the scratch space on each card.
+  With one slot on one card or with a tensor pair, automatic expert copies can use the space for cells
+  beyond the default context until the conversation needs it. Startup checks that the full context fits.
+  Fixed placements and expert homes still reserve the full amount.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -197,8 +198,12 @@ MLP and shared-expert rows, the latent up-projection by its inner dimension, and
 draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
 the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
-reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+reports no peer access (`--diag-tensor-link host|p2p` picks one). The slots share a context pool. Use `--max-running` to
+set the number of simultaneous requests. `--vision` loads the image encoder on demand when the pack includes it
+(`"vision": "dynamic"` in a server preset). Leave `--kv-pool` unset and use the shipped subset vocabulary with MTP.
+Use separate conversation directories to keep each preset's cache available. Switching between tensor and peer placement, KV formats or
+drafter layouts starts a fresh disk cache. Live expert promotion can change seeded replies even within one mode.
+
 `mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
@@ -220,7 +225,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4` selects the target attention cache format. The default is FP8.
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
