@@ -4,9 +4,9 @@
 //   2) Frozen-tier 1 GPU vs tensor mode distribution and logit parity across conv, struct, prose and pp16384 using
 //      matched GPU/CPU expert residency (top_k experts/layer by default, isolating tensor-mode math from tier-size
 //      differences), plus exact greedy identity for --spec 4 against --spec 0 (full and split 32-row windows).
-//   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
+//   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
-// Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
+// Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N] [--kv int8|nvfp4].
 // Exits 77 (skip) without two GPUs or a model path.
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -436,10 +436,10 @@ bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::stri
 }
 
 bm::LoadRequest make_req(const std::string& model_path, const std::string& profile_path,
-                         bool tensor, int spec, bool frozen, int tier_vram = -1) {
+                         const std::string& kv, bool tensor, int spec, bool frozen, int tier_vram = -1) {
     bm::LoadRequest req;
     req.paths = {model_path};
-    req.kv = "int8";
+    req.kv = kv;
     req.max_context = 65536;
     req.spec = spec;
     req.sessions = 1;
@@ -472,13 +472,20 @@ int main(int argc, char** argv) {
 
     std::string model_path;
     std::string link_mode;
+    std::string kv = "int8";
     bool quick = false;
     bool tier_vram_given = false;
     int tier_vram = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--quick") quick = true;
-        else if (arg == "--link" && i + 1 < argc) link_mode = argv[++i];
+        else if (arg == "--kv") {
+            if (++i == argc || (std::string(argv[i]) != "int8" && std::string(argv[i]) != "nvfp4")) {
+                std::fprintf(stderr, "--kv expects int8 or nvfp4\n");
+                return 1;
+            }
+            kv = argv[i];
+        } else if (arg == "--link" && i + 1 < argc) link_mode = argv[++i];
         else if (arg == "--tier-vram" && i + 1 < argc) { tier_vram = std::atoi(argv[++i]); tier_vram_given = true; }
         else model_path = arg;
     }
@@ -532,18 +539,30 @@ int main(int argc, char** argv) {
     std::vector<FixtureResult> tp_live(4);
     std::vector<int32_t> live_spec_conv;
     std::vector<float> live_spec_logits1;
+    FixtureResult live_prime, live_repeat;
+    std::printf("=== mistral5_tp2_parity: --kv %s ===\n", kv.c_str());
+    const auto full_backing = [](bm::ModelSession& sess) {
+        if (bm::Result r = sess.kv_back(65536); !r.ok()) {
+            std::printf("full 65536-position backing failed: %s\n", r.message.c_str());
+            return false;
+        }
+        sess.kv_trim(0);
+        std::printf("full 65536-position backing PASS\n");
+        return true;
+    };
 
     // ---- Pass 1: 1-GPU baseline (frozen tier) ----
     std::printf("=== mistral5_tp2_parity: Pass 1 (1-GPU reference) ===\n");
     {
         bm::Started st;
-        bm::Result r = adapter->start(make_req(model_path, profile_path, false, 4, true, tier_vram), st);
+        bm::Result r = adapter->start(make_req(model_path, profile_path, kv, false, 4, true, tier_vram), st);
         if (!r.ok()) {
             std::printf("1-GPU start failed: %s\n", r.message.c_str());
             return 1;
         }
         n_vocab = st.model->desc().n_vocab;
         bm::ModelSession& sess = *st.sessions.front();
+        if (!full_backing(sess)) return 1;
         if (!run_fixture_plain(sess, n_vocab, "one", one_tok, 1, false, ref_one) ||
             !run_fixture_plain(sess, n_vocab, "conv", conv_ids, n_gen_short, false, ref_res[0]) ||
             !run_fixture_plain(sess, n_vocab, "struct", struct_ids, n_gen_short, false, ref_res[1]) ||
@@ -557,12 +576,13 @@ int main(int argc, char** argv) {
     std::printf("=== mistral5_tp2_parity: Pass 2 (tensor mode, frozen-tier parity) ===\n");
     {
         bm::Started st;
-        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, true, tier_vram), st);
+        bm::Result r = adapter->start(make_req(model_path, profile_path, kv, true, 4, true, tier_vram), st);
         if (!r.ok()) {
             std::printf("tensor frozen start failed: %s\n", r.message.c_str());
             return 1;
         }
         bm::ModelSession& sess = *st.sessions.front();
+        if (!full_backing(sess)) return 1;
         if (!run_fixture_plain(sess, n_vocab, "one", one_tok, 1, false, tp_one) ||
             !run_fixture_plain(sess, n_vocab, "conv", conv_ids, n_gen_short, true, tp_frozen[0]) ||
             !run_fixture_spec(sess, "conv", conv_ids, n_gen_short, 4, spec_conv) ||
@@ -576,11 +596,28 @@ int main(int argc, char** argv) {
         }
     }
 
+    // A previous decode can move an expert from a CPU to a GPU kernel. Prime two independent
+    // live tiers with exactly the same conversation before comparing the second decodes.
+    std::printf("=== mistral5_tp2_parity: live plain control ===\n");
+    {
+        bm::Started st;
+        bm::Result r = adapter->start(make_req(model_path, profile_path, kv, true, 4, false), st);
+        if (!r.ok()) {
+            std::printf("tensor control start failed: %s\n", r.message.c_str());
+            return 1;
+        }
+        bm::ModelSession& sess = *st.sessions.front();
+        if (!run_fixture_plain(sess, n_vocab, "control:prime", conv_ids, n_gen_short, true, live_prime) ||
+            !run_fixture_plain(sess, n_vocab, "control:repeat", conv_ids, n_gen_short, true, live_repeat)) {
+            return 1;
+        }
+    }
+
     // ---- Pass 3: tensor mode, live dynamic promotion (64K context) ----
     std::printf("=== mistral5_tp2_parity: Pass 3 (tensor mode, live dynamic promotion) ===\n");
     {
         bm::Started st;
-        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, false), st);
+        bm::Result r = adapter->start(make_req(model_path, profile_path, kv, true, 4, false), st);
         if (!r.ok()) {
             std::printf("tensor live start failed: %s\n", r.message.c_str());
             return 1;
@@ -660,18 +697,24 @@ int main(int argc, char** argv) {
     check_spec("prose", tp_frozen[2].tokens, spec_prose);
     check_spec("s32:ful", tp_frozen[1].tokens, spec32_full);
     check_spec("s32:prt", tp_frozen[1].tokens, spec32_part);
-    // On a live promoting tier, dynamic CPU (q8_0) -> GPU (q8_1) promotions between runs can shift logits by ~0.02 and
-    // flip a near-tied greedy step; verify the live spec4 verify-window logits directly against live plain step 1.
-    {
-        FixtureResult a{"live_plain1", tp_live[0].logits1, {}, {tp_live[0].tokens[1]}};
-        FixtureResult b{"live_spec1", live_spec_logits1, {}, {live_spec_conv[1]}};
+    // Check both the starting point and the speculative step using the same numeric bounds.
+    const auto live_step = [&](const char* name, const FixtureResult& plain, const std::vector<float>& logits,
+                               const std::vector<int32_t>& tokens) {
+        if (plain.tokens.size() != (size_t) n_gen_short || tokens.size() != (size_t) n_gen_short) {
+            std::printf("  %s: expected %d tokens, got %zu/%zu -> FAIL\n", name, n_gen_short, plain.tokens.size(), tokens.size());
+            all_ok = false;
+            return;
+        }
+        FixtureResult a{"live_plain1", plain.logits1, {}, {plain.tokens[1]}};
+        FixtureResult b{"live_verify1", logits, {}, {tokens[1]}};
         const ParityStats s = compare_fixture(a, b);
-        const bool pass = s.nan_count == 0 && s.cosine >= 0.995 && s.max_abs <= 1.0 && s.top1_match == 1 &&
-                          (int) live_spec_conv.size() == n_gen_short;
-        std::printf("  spec4  live:cv: cosine=%.7f max_abs=%.5f top1=%d len=%zu/%d -> %s\n",
-                    s.cosine, s.max_abs, s.top1_match, live_spec_conv.size(), n_gen_short, pass ? "PASS" : "FAIL");
+        const bool pass = s.nan_count == 0 && s.cosine >= 0.995 && s.max_abs <= 1.0 && s.top1_match == 1;
+        std::printf("  %s: cosine=%.7f max_abs=%.5f top1=%d len=%zu/%d -> %s\n",
+                    name, s.cosine, s.max_abs, s.top1_match, tokens.size(), n_gen_short, pass ? "PASS" : "FAIL");
         if (!pass) all_ok = false;
-    }
+    };
+    live_step("live prime", live_prime, tp_live[0].logits1, tp_live[0].tokens);
+    live_step("spec4  live:cv", live_repeat, live_spec_logits1, live_spec_conv);
 
     for (int i = 0; i < 4; ++i) {
         const ParityStats s = compare_fixture(ref_res[(size_t) i], tp_live[(size_t) i]);
