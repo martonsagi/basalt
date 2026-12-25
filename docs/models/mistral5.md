@@ -180,8 +180,11 @@ rate that falls with the length.
 
 With one verified peer matching the build's compute capability, `peer-prefill` defaults to `on`. For reads that fit one
 prompt chunk (up to 16,384 rows), the peer computes its own routed experts and writes the FP32 results into their
-original choice slots on the main GPU. The main GPU combines them in the usual order. Larger passes reuse staged weights
-across chunks. Insufficient peer scratch space or an unverified link also selects staging. To always stage weights,
+original choice slots on the main GPU. When there is room on the peer, it stores the results locally and sends
+complete rows in a separate scatter on the same stream. A single scratch buffer serves successive slices. With
+less room the down product writes directly to the main card. The main GPU combines the rows in the usual order.
+Larger passes reuse staged weights across chunks. Insufficient peer scratch space or an unverified link also
+selects staging. To always stage weights,
 set `"peer-prefill": "off"` on the model in Config and restart the server. Prompt memory loans can change
 expert cache residency and sampled continuations.
 

@@ -7,6 +7,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -79,7 +80,21 @@ struct PromptPath::PeerRead {
         scratch.dst = (int32_t*) alloc(capacity * sizeof(int32_t));
         scratch.xq_h = alloc(prefill::mxfp8::act_bytes(capacity, g.n_ff_exp));
         size_t free = 0, total = 0;
-        return ok && cudaMemGetInfo(&free, &total) == cudaSuccess && free >= (64ull << 20);
+        if (!ok || cudaMemGetInfo(&free, &total) != cudaSuccess || free < kPeerReadFloor) return false;
+        const size_t bytes = (size_t) capacity * g.n_latent * sizeof(float);
+        if (peer_output_fits(free, bytes)) {
+            // A concurrent allocation can take the space after the probe. Direct writes still work.
+            bool available = true;
+            scratch.packed = (float*) core::device_take(remote, bytes, available);
+            if (!available) return cudaGetLastError() == cudaErrorMemoryAllocation;
+            if (cudaMemGetInfo(&free, &total) != cudaSuccess) return false;
+            if (free < kPeerReadFloor) {
+                if (cudaFree(scratch.packed) != cudaSuccess) return false;
+                remote.pop_back();
+                scratch.packed = nullptr;
+            }
+        }
+        return true;
     }
 
     bool tables(const std::vector<const void*>& peer_up, const std::vector<const void*>& peer_dn, cudaStream_t st) {

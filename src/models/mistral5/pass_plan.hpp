@@ -6,6 +6,13 @@
 
 namespace basalt::models::mistral5 {
 
+constexpr uint64_t kPeerReadFloor = 64ull << 20;
+
+/// The optional return buffer must leave the peer's minimum free space intact.
+inline bool peer_output_fits(uint64_t free, uint64_t bytes) {
+    return free >= kPeerReadFloor && free - kPeerReadFloor >= bytes;
+}
+
 /// Only a single chunk can skip the peer weights without giving up their reuse across chunks.
 inline bool peer_read(bool enabled, int peers, bool direct, int rows, int chunk) {
     return enabled && peers == 1 && direct && rows > 0 && rows <= chunk;

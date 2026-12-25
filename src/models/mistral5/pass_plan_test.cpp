@@ -51,6 +51,13 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 }  // namespace
 
 int main() {
+    using basalt::models::mistral5::kPeerReadFloor;
+    using basalt::models::mistral5::peer_output_fits;
+    constexpr uint64_t packed = 4096ull * 10 * 768 * sizeof(float);
+    expect(peer_output_fits(0, packed), 0, "peer below reserve");
+    expect(peer_output_fits(kPeerReadFloor + packed - 1, packed), 0, "write directly");
+    expect(peer_output_fits(kPeerReadFloor + packed, packed), 1, "return complete rows");
+    expect(peer_output_fits(UINT64_MAX, UINT64_MAX), 0, "peer reserve overflow");
     using basalt::models::mistral5::peer_read;
     using basalt::models::mistral5::tensor_grid_rows;
     using basalt::models::mistral5::tensor_window_cutoff;

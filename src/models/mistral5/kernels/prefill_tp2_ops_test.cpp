@@ -6,6 +6,7 @@
 //           rms_norm_fp8_halves_kshard (width 3072 and 768) at ragged rows in {129, 2047, 14856, 16383} ->
 //           ranks bit-identical (0 byte diffs) and cosine >= 0.999 vs FP64 CPU reference.
 // Exit 77 if no CUDA device (Test 2 skips gracefully if < 2 P2P GPUs).
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
@@ -937,6 +938,14 @@ void test_pf_turbo_and_moe_sort() {
         const auto gb = d_bounds.down(), gt = d_tok.down(valid), gd = d_dst.down(valid), ge = d_exp.down(valid);
         expect(gb == ref_bounds && gt == ref_tok && gd == ref_dst && ge == ref_exp,
                "moe_sort exact stable R=%d K=%d NE=%d (valid=%d)", R, K, NE, valid);
+        std::vector<float> packed(P * 8), result(P * 8, 0.f);
+        for (int i = 0; i < P * 8; ++i) packed[i] = (float) (i + 1);
+        for (int i = 0; i < valid; ++i) std::copy_n(&packed[i * 8], 8, &result[ref_dst[i] * 8]);
+        DBuf<float> src(0, P * 8), out(0, P * 8);
+        src.up(packed);
+        bk::scatter_rows_f32(src.p, out.p, d_dst.p, P, 8, st, d_bounds.p + NE);
+        CK(cudaStreamSynchronize(st));
+        expect(out.down() == result, "peer prompt return in choice order with omitted rows untouched");
         const float ms = bench([&] { bk::moe_sort(d_ids.p, R, K, NE, d_scr.p, d_bounds.p, d_tok.p, d_dst.p, d_exp.p, st); }, 50);
         std::printf("BENCH moe_sort (R=%d K=%d NE=%d): %.3f ms (%.1f us)\n", R, K, NE, ms, ms * 1000.f);
     }

@@ -594,7 +594,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
         w_->ex_rows = peer_->results;
-        basalt::log::info("basalt mistral5", "peer prompt active: %d rows, FP32 choice rows over P2P", rows);
+        basalt::log::info("basalt mistral5", "peer prompt active: %d rows, FP32 choice rows over P2P (%s)",
+                          rows, peer_->scratch.packed ? "packed" : "direct");
     }
     began_ = true;
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
@@ -915,15 +916,19 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.act = b.xq_h;
     dn.act_rows = max_pairs;
     dn.ids = nullptr;
-    dn.dst_ids = b.dst;
+    // With space on the peer, finish the down product locally, then return complete FP32 rows.
+    // The usual weighted sum on the main card still reads the original (token, choice) order.
+    float* packed = rw ? nullptr : b.packed;
+    dn.dst_ids = packed ? nullptr : b.dst;
     if (rw) {
         cudaMemsetAsync(out, 0, (size_t) rows * (size_t) LT * sizeof(float), st);
         dn.dst_tok = b.tok;
         dn.dst_weights = rw;
     }
-    dn.dst = out;
+    dn.dst = packed ? packed : out;
     dn.ld_dst = LT;
     mx::run(dn, st);
+    if (packed) bk::scatter_rows_f32(packed, out, b.dst, max_pairs, LT, st, b.bounds + NE);
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
