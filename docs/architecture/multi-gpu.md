@@ -15,14 +15,14 @@ server config (`serve/config.py` `MODEL_OPTIONS`), so each model in a config set
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `gpu` | `0`, `0,1`, `1,0,2`, ..., `all` | GPU 0 alone, with one warning that names the other visible cards | The cards, numbered as `nvidia-smi` numbers them. The first card listed is the main card. `all` is every visible card in order, so GPU 0 is the main card. |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Muse Glimmer 1.5: exactly two cards) | none | Required when `gpu` names two or more cards; an error with one card. |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5: exactly two cards) | none | Required when `gpu` names two or more cards; an error with one card. |
 | `gpu-share` | positive numbers, one per card, such as `3,1` | see [shares](#shares) | Relative shares in the order of `gpu`; an error with one card; refused with `tensor`. |
 
 - **peer:** the main card runs every layer and the others help: experts and prompt stages in a mixture-of-experts model, prompt
   stages in a dense one.
 - **split:** the layers are divided between the cards in order; each layer's KV and state stay on its card; the cuts follow the
   shares.
-- **tensor:** every layer sharded across two cards in equal halves. Qwen4-35B-A3B and Muse Glimmer 1.5 run it on exactly two
+- **tensor:** every layer sharded across two cards in equal halves. Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 run it on exactly two
   cards; other models refuse it. An explicit `gpu-share` is refused.
 
 One mode per run: a split with a peer on a third card does not exist. Inside peer mode the models keep their per-operation splits
@@ -43,7 +43,8 @@ gpu-mode "auto": expected peer, split or tensor
 gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
 gpu-share: gpu names one card (gpu "0"); shares need two or more
 gpu-share is unavailable with gpu-mode tensor: each card holds an equal half
-gpu-mode split: Hy4-flash does not run it; it runs peer
+gpu-mode split: GLM-5.3-Flash does not run it; it runs peer
+gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
 gpu-mode tensor: Muse Glimmer 1.5 takes at most 2 cards; gpu names 3
 gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
 gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
@@ -89,7 +90,7 @@ given `gpu-share` is used for every use except tensor, which refuses it; otherwi
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
-| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B and Muse Glimmer 1.5) | equal; an explicit `gpu-share` is refused |
+| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5) | equal; an explicit `gpu-share` is refused |
 
 ## The shared layer
 
@@ -110,6 +111,13 @@ it (a split cut that fits is kept; without `gpu-share`, one that does not fit mo
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
 A tensor model opens its own cards and places every layer itself; the shared layer only checks `gpu_modes()`.
 
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
+
 ### What a model declares
 
 ```cpp
@@ -122,7 +130,7 @@ virtual std::string gpu_report(int card) const;
 ```
 
 A model that runs split derives `SplitHooks` and calls `split_open` itself during its load; tensor has no hook class and is
-the model's own (Qwen4-35B-A3B and Muse Glimmer 1.5). `gpu_modes()` is what makes the shared layer refuse the modes the model
+the model's own (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5). `gpu_modes()` is what makes the shared layer refuse the modes the model
 lacks, so every model states it, including one that runs a single card only (all zeros).
 
 ### Peer
@@ -168,7 +176,7 @@ at the old sizes, so those bytes are swapped.
 
 ### Tensor
 
-Qwen4-35B-A3B and Muse Glimmer 1.5 run tensor on exactly two cards; each model owns the mode, so there is no shared hook class
+Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 run tensor on exactly two cards; each model owns the mode, so there is no shared hook class
 like `PeerHooks` or `SplitHooks`. The shared layer parses `tensor`, checks `GpuModes::tensor` (2 for both, 0 for every other
 model), and refuses an explicit `gpu-share`.
 
@@ -200,7 +208,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
 | DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
-| Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
+| Hy4-flash and Hy4.1-flash | 4 cards: experts by layer block | 2 cards | refused |
 | Qwen4-35B-A3B | 4 cards: experts and prompt layers | 8 cards | 2 cards: every layer and expert sharded in half |
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
@@ -208,7 +216,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Muse Glimmer 1.5 | refused (dense: no experts to lend) | 8 cards | 2 cards: every layer sharded 50/50 |
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
-| Mistral 5 Nano | 6 cards: experts by layer block | refused | refused |
+| Mistral 5 Nano | 6 cards with experts distributed across layers | refused | 2 cards |
 
 `peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM, Mistral 5) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
@@ -217,7 +225,9 @@ and Inkling's `InklingModel` derive both hooks.
 Model-specific peer behaviour worth knowing when extending:
 
 - **Flash-Next** takes its prompt stage cuts over layers 2..n and splits a part into stages only while no other slot decodes; a
-  peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`. `--diag-main-card-bits` makes a stage on another card compute
+  peer computes a per-layer balanced share of a routed-only prompt chunk's experts (up to `kStreamAllMinPeer - 1` tokens, with
+  prompt-split deferral kept at `kPeerSplitDeferMax`), using hardware-derived throughput rates and measured host links (driver-only
+  link rates under `--reproducible`). `--diag-main-card-bits` makes a stage on another card compute
   the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or split is comparable
   bitwise against one card.
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
@@ -232,6 +242,7 @@ Model-specific peer behaviour worth knowing when extending:
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
+  A lone request's window verifies the drafter's tree, each card on its own layers' cells.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.
@@ -261,7 +272,7 @@ compares: bitwise steps, greedy identity, KLD (mean, worst), top-1; exit 0 only 
 | peer, experts, whole model | the same mode with the tier frozen; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
 | peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's rows equal the main card's for the same experts; every spilled expert copied back: bitwise |
 | split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical |
-| tensor (Qwen4-35B-A3B, Muse Glimmer 1.5) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
+| tensor (Qwen4-35B-A3B, Mistral 5 Nano, Muse Glimmer 1.5) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
 
 KLD is [wikitext KLD](../precision/quality.md#wikitext-kld) through the decode path; the preferred quality check is the
 [quality suite](../precision/quality-suite.md). A peer's expert sum can reorder against one card's, which shows as rounding-level

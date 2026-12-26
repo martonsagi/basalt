@@ -1,7 +1,6 @@
 // include/basalt/kernels/tp_sync.cuh - device-side flag, store and load helpers the two-GPU TP=2 kernels share
 // (src/kernels/cuda/tp_allreduce.cu, tp_allreduce_fp8.cu, tp_head.cu, and model-specific TP kernels).
 #pragma once
-
 #include "basalt/kernels/doorbell.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

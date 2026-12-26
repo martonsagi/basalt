@@ -123,7 +123,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             if (!p2p) {   // the main card also sends the embedded rows
                 const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_i8_row_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
-                     cudaHostAlloc(&a.stage[r], (size_t) kChunk * row, cudaHostAllocPortable) == cudaSuccess;
+                     cudaHostAlloc(&a.stage[r], (size_t) kTensorChunk * row, cudaHostAllocPortable) == cudaSuccess;
                 for (auto& part : a.left[r])
                     for (cudaEvent_t& e : part) event(e);
             }
@@ -242,7 +242,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         sh1 = std::make_unique<Shared>();
-        if (!sh1->init(m, rows, false, err, false) || !sh1->prompt.init(m, err)) {
+        if (!sh1->init(m, rows, Shared::Role::Later, err) || !sh1->prompt.init(m, err)) {
             err = "CUDA" + std::to_string(devs[1]) + ": " + err;
             return false;
         }
@@ -713,12 +713,12 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     try {
         for (int t = t0; t < r.n_tokens;) {
             const int64_t at = r.pos + t;
-            const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / kChunk + 1) * kChunk - at);
-            if ((at + n - 1) % kChunk < kRows) break;   // decode windows read it
+            const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / kTensorChunk + 1) * kTensorChunk - at);
+            if ((at + n - 1) % kTensorChunk < kRows) break;   // decode windows read it
             finish(k, rows[k], done);
             if (t > t0 && r.stop && r.stop()) break;
             // t includes the other lane's queued rows. Drain them before reporting a resumable boundary.
-            if (t > t0 && r.yield && r.yield->requested && r.yield->requested(t, kChunk)) {
+            if (t > t0 && r.yield && r.yield->requested && r.yield->requested(t, kTensorChunk)) {
                 paused = true;
                 break;
             }

@@ -30,7 +30,10 @@ public:
     /// stream and forgets the region; the encoder can attach to another region (or this one again) afterwards.
     /// When `pinned` is requested and the driver refuses page-locked memory, `stage` logs a warning and falls back to
     /// pageable host memory.
-    /// With stream_layers, the patch encoder uploads two layers at a time from the host image.
+    /// With `stream_layers`, a page-locked unpooled tower can keep two layer slots on the device and overlap the next
+    /// layer's upload with the current layer. `arena_bytes` is then the streamable minimum; `attach` uses the resident
+    /// layout instead when its supplied region is at least `resident_arena_bytes`. If page locking is unavailable,
+    /// staging keeps the full resident layout.
     bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream_layers = false);
     bool create(std::string& err);
     size_t weights_bytes() const;
@@ -39,8 +42,10 @@ public:
     /// Test hook: makes the next `stage` with `pinned` see the driver refuse page-locked memory.
     void set_fail_pinned_weights(bool fail);
     size_t arena_bytes(int max_tokens) const;
+    size_t resident_arena_bytes(int max_tokens) const;
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
+    bool layers_streamed() const;
 
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.

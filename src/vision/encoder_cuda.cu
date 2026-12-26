@@ -115,7 +115,8 @@ struct CudaEncoder::Impl {
     // stream through two device slots, each copied in while the layer before it runs: the region holds the weights before the
     // layers, two layers and the work buffers
     bool pool = false;
-    bool stream_layers = false;
+    bool streamable = false;   // staging can use either resident weights or two streamed slots
+    bool layerwise = false;    // the current attachment selected the streamed layout
     size_t o_layers = 0, layer_bytes = 0;      // the layers' first byte in the image, one layer's bytes
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t copied[2] = {}, done[2] = {};  // a slot's layer is in; the layer in a slot is spent
@@ -152,10 +153,12 @@ struct CudaEncoder::Impl {
 
     struct StreamSyncOnFail {
         cudaStream_t s;
+        cudaStream_t copy = nullptr;
         bool ok = false;
         ~StreamSyncOnFail() {
-            if (!ok && s) {
-                (void) cudaStreamSynchronize(s);
+            if (!ok) {
+                if (s) (void) cudaStreamSynchronize(s);
+                if (copy) (void) cudaStreamSynchronize(copy);
                 (void) cudaGetLastError();
             }
         }
@@ -176,8 +179,10 @@ struct CudaEncoder::Impl {
         for (cudaEvent_t ev : {copied[0], copied[1], done[0], done[1]})
             if (ev) cudaEventDestroy(ev);
     }
-    // Streamed towers keep only the head and two alternating layer slots on the device.
-    size_t dev_weights() const { return stream_layers ? o_layers + 2 * layer_bytes : wbytes; }
+    size_t streamed_weights() const { return o_layers + 2 * layer_bytes; }
+    size_t minimum_weights() const { return (pool || streamable) ? streamed_weights() : wbytes; }
+    size_t resident_weights() const { return pool ? streamed_weights() : wbytes; }
+    size_t placed_weights() const { return (pool || layerwise) ? streamed_weights() : wbytes; }
     void release_image() {
         if (!image) return;
         if (image_pinned) {
@@ -284,11 +289,12 @@ struct CudaEncoder::Impl {
         return true;
     }
 
-    bool stage(const Mmproj& m, bool pinned, std::string& e, bool stream_weights = false) {
+    bool stage(const Mmproj& m, bool pinned, std::string& e, bool stream_layers = false) {
+        streamable = false;
+        layerwise = false;
         const Hparams& h = m.hp();
         cls = m.find("v.class_embd") != nullptr;
         pool = m.find("mm.input_projection.weight") != nullptr;
-        stream_layers = pool || (stream_weights && !cls && h.layers > 2);
         K = pool ? h.merge : 2;
         if (pool && (K < 2 || h.rope_theta <= 0.f)) {
             e = "unexpected projector hyper-parameters";
@@ -346,6 +352,9 @@ struct CudaEncoder::Impl {
         layer_bytes = (cur - o_layers) / (size_t) layers;
         wbytes = cur;
         if (!alloc_image(pinned, e)) return false;
+        // Async host-to-device copies overlap kernels only from actual page-locked memory. A failed pin request uses
+        // the resident layout, whose one upload remains correct from pageable memory.
+        streamable = stream_layers && image_pinned && !hy4 && layers > 2;
         std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
@@ -565,7 +574,15 @@ struct CudaEncoder::Impl {
     }
 
     size_t arena_bytes(int max_tokens) const {
-        return max_tokens > 0 && max_tokens <= INT_MAX / (K * K) ? dev_weights() + work((size_t) max_tokens * K * K).total() : 0;
+        return max_tokens > 0 && max_tokens <= INT_MAX / (K * K)
+                   ? minimum_weights() + work((size_t) max_tokens * K * K).total()
+                   : 0;
+    }
+
+    size_t resident_arena_bytes(int max_tokens) const {
+        return max_tokens > 0 && max_tokens <= INT_MAX / (K * K)
+                   ? resident_weights() + work((size_t) max_tokens * K * K).total()
+                   : 0;
     }
 
     bool attach(void* base, size_t bytes, int max_tokens, std::string& e) {
@@ -574,7 +591,10 @@ struct CudaEncoder::Impl {
         if (!create(e)) return false;
         const int new_nmax = max_tokens * K * K;
         const Work w = work((size_t) new_nmax);
-        if (bytes < dev_weights() + w.total()) { e = "the encoder's device region is too small"; return false; }
+        const size_t minimum = minimum_weights() + w.total();
+        const size_t resident = resident_weights() + w.total();
+        if (bytes < minimum) { e = "the encoder's device region is too small"; return false; }
+        layerwise = streamable && bytes < resident;
         const basalt::core::OnDevice od(device);
         struct AttachGuard {
             Impl* self;
@@ -588,6 +608,7 @@ struct CudaEncoder::Impl {
                     self->arena = nullptr;
                     self->arena_size = 0;
                     self->nmax = 0;
+                    self->layerwise = false;
                 }
             }
         } guard{this};
@@ -600,11 +621,12 @@ struct CudaEncoder::Impl {
         wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
         wpatch16 = (__nv_bfloat16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
         stdb = (float*) at(o_stdb); stds = (float*) at(o_stds);
-        L.resize(stream_layers ? 2 : layers);
+        L.resize((pool || layerwise) ? 2 : layers);
         for (int l = 0; l < (int) L.size(); ++l) {
-            LayerOff o = LO[pool ? 0 : l];
-            if (pool)
-                for (size_t* f : {&o.ln1w, &o.apost, &o.ln2w, &o.fpost, &o.qn, &o.kn, &o.wqkv, &o.wo, &o.wup, &o.wdown})
+            LayerOff o = LO[(pool || layerwise) ? 0 : l];
+            if (pool || layerwise)
+                for (size_t* f : {&o.ln1w, &o.ln1b, &o.ln2w, &o.ln2b, &o.bqkv, &o.bo, &o.bup, &o.bdown,
+                                  &o.wqkv, &o.wo, &o.wup, &o.wdown, &o.ls1, &o.ls2, &o.apost, &o.fpost, &o.qn, &o.kn})
                     *f += (size_t) l * layer_bytes;
             Layer& y = L[l];
             y.ln1w = (float*) at(o.ln1w); y.ln1b = (float*) at(o.ln1b); y.ln2w = (float*) at(o.ln2w); y.ln2b = (float*) at(o.ln2b);
@@ -614,7 +636,7 @@ struct CudaEncoder::Impl {
             y.ls1 = (float*) at(o.ls1); y.ls2 = (float*) at(o.ls2);
             y.apost = (float*) at(o.apost); y.fpost = (float*) at(o.fpost); y.qn = (float*) at(o.qn); y.kn = (float*) at(o.kn);
         }
-        size_t cur = dev_weights();
+        size_t cur = placed_weights();
         auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
         d_patches = (float*) next(w.patches); x = (float*) next(w.x); g = (float*) next(w.g);
         act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
@@ -622,7 +644,7 @@ struct CudaEncoder::Impl {
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
-        CK(cudaMemcpyAsync(arena, image, stream_layers ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(arena, image, (pool || layerwise) ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
             CK(cudaMemsetAsync(qh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
@@ -640,6 +662,7 @@ struct CudaEncoder::Impl {
         arena = nullptr;
         arena_size = 0;
         nmax = 0;
+        layerwise = false;
     }
 
     bool init(const Mmproj& m, int max_tokens, std::string& e) {
@@ -668,26 +691,10 @@ struct CudaEncoder::Impl {
             return false;
         }
         own = base;
-        if (!stream_layers) release_image();   // all weights are on the device
+        if (!pool) release_image();   // the weights are on the device (the pooled tower's layers stream from the image)
         return true;
     }
     void* own = nullptr;   // the arena `init` allocated
-
-    // Every layer starts with ln1w. Refill a slot only after its last product has read it.
-    bool issue_layer(int l) {
-        const int sl = l & 1;
-        CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
-        CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
-        CK(cudaEventRecord(copied[sl], copy_stream));
-        return true;
-    }
-    bool prime_layers() {
-        return issue_layer(0) && (layers < 2 || issue_layer(1));
-    }
-    bool advance_layer(int l) {
-        CK(cudaEventRecord(done[l & 1], stream));
-        return l + 2 >= layers || issue_layer(l + 2);
-    }
 
     bool run(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
         if (cls || pool) { fail("this projector reads a picture, not patch rows"); return false; }
@@ -709,7 +716,7 @@ struct CudaEncoder::Impl {
             return false;
         }
         const basalt::core::OnDevice od(device);
-        StreamSyncOnFail guard{stream};
+        StreamSyncOnFail guard{stream, layerwise ? copy_stream : nullptr};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
@@ -732,11 +739,21 @@ struct CudaEncoder::Impl {
         if (!hy4) launch_rope_table(rope, n, gx, stream);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
-        StreamSyncOnFail upload{stream_layers ? copy_stream : nullptr};
-        if (stream_layers && !prime_layers()) return false;
+        auto issue = [&](int l) {
+            const int sl = l & 1;
+            CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
+            CK(cudaMemcpyAsync(arena + o_layers + (size_t) sl * layer_bytes,
+                               image + o_layers + (size_t) l * layer_bytes, layer_bytes,
+                               cudaMemcpyHostToDevice, copy_stream));
+            CK(cudaEventRecord(copied[sl], copy_stream));
+            return true;
+        };
+        if (layerwise)
+            for (int l = 0; l < std::min(layers, 2); ++l)
+                if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
-            const Layer& y = L[stream_layers ? l & 1 : l];
-            if (stream_layers) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
+            if (layerwise) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
+            const Layer& y = L[layerwise ? (l & 1) : l];
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
@@ -750,7 +767,10 @@ struct CudaEncoder::Impl {
             launch_bias_gelu(g, y.bup, act, n, F, stream);
             if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
             launch_bias_residual(x, g, y.bdown, n, E, stream);
-            if (stream_layers && !advance_layer(l)) return false;
+            if (layerwise) {
+                CK(cudaEventRecord(done[l & 1], stream));
+                if (l + 2 < layers && !issue(l + 2)) return false;
+            }
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
         if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
@@ -766,7 +786,6 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         CK(cudaGetLastError());
-        upload.ok = true;
         guard.ok = true;
         if (tap) tap("out", out.data(), out.size());
         return true;
@@ -860,7 +879,7 @@ struct CudaEncoder::Impl {
             return false;
         }
         const basalt::core::OnDevice od(device);
-        StreamSyncOnFail guard{stream};
+        StreamSyncOnFail guard{stream, copy_stream};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
@@ -882,8 +901,16 @@ struct CudaEncoder::Impl {
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         launch_rope_pool(rope, n, gx, K, theta, stream);
         const float scale_log2 = 1.4426950408889634f;   // unscaled scores
-        StreamSyncOnFail upload{copy_stream};
-        if (!prime_layers()) return false;
+        // layer l into slot l % 2 once the layer before it there is spent
+        auto issue = [&](int l) {
+            const int sl = l & 1;
+            CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
+            CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
+            CK(cudaEventRecord(copied[sl], copy_stream));
+            return true;
+        };
+        for (int l = 0; l < std::min(layers, 2); ++l)
+            if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
             const Layer& y = L[l & 1];
             CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
@@ -898,7 +925,8 @@ struct CudaEncoder::Impl {
             launch_gelu_gate(g, act, n, F, stream);
             if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
             launch_norm_residual(x, g, y.fpost, n, eps, stream);
-            if (!advance_layer(l)) return false;
+            CK(cudaEventRecord(done[l & 1], stream));
+            if (l + 2 < layers && !issue(l + 2)) return false;
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
         launch_pool_finish(x, stdb, stds, act, m, K, eps, stream);
@@ -908,7 +936,6 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         CK(cudaGetLastError());
-        upload.ok = true;
         guard.ok = true;
         if (tap) tap("out", out.data(), out.size());
         return true;
@@ -945,12 +972,14 @@ size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
 void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
+size_t CudaEncoder::resident_arena_bytes(int max_tokens) const { return impl_->resident_arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
     if (impl_->attach(arena, bytes, max_tokens, err)) return true;
     if (err.empty()) err = impl_->err;
     return false;
 }
 void CudaEncoder::detach() { impl_->detach(); }
+bool CudaEncoder::layers_streamed() const { return impl_->layerwise; }
 size_t CudaEncoder::device_bytes() const { return impl_->arena_size; }
 std::string CudaEncoder::last_error() const { return impl_->err; }
 

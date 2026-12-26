@@ -113,6 +113,8 @@ private:
     // a reply of blocks, outside a thinking block: where it is before (and after) the answer
     enum class Phase { answer, between, opened, done };   // in the answer; a block may open; after a header; answered
 
+    enum class Draft { none, text, open, closed };   // outside the thinking, plain thinking, in a drafted call, just after it
+
     // Mutable parse state of the request (small and cheap to copy for speculative lookahead, separate from mask buffer).
     struct State {
         GrammarState st;
@@ -122,11 +124,12 @@ private:
         bool after_header = false;        // the last token opened a block
         bool header_starts_call = false;  // a grammar of blocks also allows tool calls opening with block_header
         Phase phase = Phase::answer;
-        // hold_calls_, before a call: the text since the last framing token (its end when long), and whether it is a
+        // hold_calls_, before a call: the text since the last framing token (the end of a long one), and whether it is a
         // message's whole body so far, still blank or a part of ToolForm::call_start
         std::string said;
         bool opens = false;
         bool header = false;       // in a message's header, which has to name its recipient (call_head) before it ends
+        Draft draft = Draft::none;
     };
     enum class Hold { pass, refused, started };
 
@@ -137,6 +140,9 @@ private:
     Hold hold_call(State& s, int32_t token, const std::string& b) const;
     void note_said(State& s, int32_t token, const std::string& b) const;
     void forbid_held(size_t n_words, const uint32_t*& bits);
+    // In a header that names nobody so far: it may not end here.
+    bool unnamed(const State& s) const;
+    bool tag_after_draft(const State& s, const std::string& b) const;
     bool is_framing(int32_t token) const;
     int propose_from(State& cur, int max_add, int32_t* out) const;
     void build_first_mask();
@@ -155,6 +161,7 @@ private:
     std::vector<uint8_t> first_mask_;       // the tokens that start one of their names
     bool must_call_ = false;                // every block that opens is a call
     int32_t header_open_ = -1;              // hold_calls_: the control token a header follows (the last one of call_join)
+    std::string role_;                      // hold_calls_: what a header may start with before its recipient (<start>role to=)
     bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think

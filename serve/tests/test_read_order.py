@@ -12,18 +12,17 @@ class ReadOrder(test_parallel.ParallelCase):
         """A long turn whose conversation an idle slot holds goes before a long read that gave way; a new one does not."""
         self.start(2)
         e = self.engine
-        e.slot_held[0] = 119_000
-        self.assertEqual(e._to_read(121_000), 2_000)
-        self.assertEqual(e._to_read(118_000), 1)             # sent back without its thinking: shorter than the slot
-        self.assertEqual(e._to_read(100_000), 100_000)       # too short to continue it
-        self.assertEqual(self.control_order([("read", 200_000, True), ("turn", e._to_read(121_000), False)]),
-                         ["turn", "read"])
-        self.assertEqual(self.control_order([("read", 200_000, True), ("new", 121_000, False)]), ["read", "new"])
-        e.slot_busy[0] = True
+        key = (e.gen, 7)
+        e.held_tokens = {key: None}
+        e.wait_lens.append([121_000, 0, key, 121_000])
         try:
-            self.assertEqual(e._to_read(121_000), 121_000)   # its slot runs: nothing to continue
+            e._note_left(e.gen, "LEFT 7 119000")
+            left = e.wait_lens[0][0]
         finally:
-            e.slot_busy[0] = False
+            e.wait_lens.clear()
+        self.assertEqual(left, 2_000)
+        self.assertEqual(self.control_order([("read", 200_000, True), ("turn", left, False)]), ["turn", "read"])
+        self.assertEqual(self.control_order([("read", 200_000, True), ("new", 121_000, False)]), ["read", "new"])
 
 
 class ReadUnderWay(unittest.TestCase):
@@ -37,7 +36,7 @@ class ReadUnderWay(unittest.TestCase):
 
         def control(cancel, on_token, idle=None, **kw):
             idle()
-            e._note_resume("RESUME 20")
+            e._note_read("PP 20 60 1 1".split())
             idle()
             e._note_read("PP 50 60 1 1".split())
             idle()
@@ -47,7 +46,7 @@ class ReadUnderWay(unittest.TestCase):
                 yield None
         e._control = control
         list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
-        self.assertEqual(asked, [60, 40, 10])
+        self.assertEqual(asked, [60, 40])  # the nearly finished read cannot give way
 
     def test_a_read_that_gave_way_counts_what_its_slot_lacks(self):
         e, waits, cancel = self.engine([True, False], 1, (1, 40)), [], threading.Event()

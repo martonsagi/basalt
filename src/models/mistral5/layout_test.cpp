@@ -16,7 +16,7 @@ int main() {
     g.n_used = 8;
     g.n_ff_exp = g.n_latent = 1024;
     g.n_moe = 2;
-    g.blocks = {{0, Kind::Gdp, 0}, {1, Kind::Sdsa, 1}};
+    g.blocks = {{0, 0, Kind::Gdp, 0}, {1, 1, Kind::Sdsa, 1}};
     CHECK(cache_format("nvfp4") == KvFmt::Nvfp4);
     CHECK(cache_format("fp8") == KvFmt::Fp8);
     CHECK(cache_format("int8") == KvFmt::Int8);
@@ -66,7 +66,7 @@ int main() {
             req.gpus.cards.resize(mode == Mode::One ? 1 : 2);
             for (KvFmt kv : {KvFmt::Int8, KvFmt::Fp8, KvFmt::Nvfp4}) {
                 for (int drafts = 0; drafts <= kMaxDrafts; ++drafts) {
-                    const bool solo = slots == 1 && mode != Mode::Peer && drafts == kMaxDrafts;
+                    const bool solo = slots == 1 && drafts == kMaxDrafts;
                     const bool eligible = mode != Mode::One && kv == KvFmt::Nvfp4 && drafts == kMaxDrafts;
                     CHECK(series_supported(kv, drafts, req) == eligible);
                     for (bool on : {false, true}) {
